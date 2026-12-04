@@ -18,6 +18,9 @@
 //!   guest's display mode from the window's pixel size so the display keeps offering the
 //!   configured resolution (e.g. 5120x2880 HiDPI supersampled into a 4K borderless window) and
 //!   scales the frame on the GPU. Default: off.
+//! - `REIMS_VGPU_WINDOW_RELEASE_KEYS`: an additional release shortcut for SDL's windows on
+//!   Windows and Linux, such as `Ctrl+Shift+F12`. Reims-Go's capture shortcut plugin can supply
+//!   it through its own namespace. The built-in release chord remains available.
 
 use std::sync::OnceLock;
 
@@ -31,6 +34,12 @@ pub const IMPL_VAR: &str = "REIMS_VGPU_WINDOW_IMPL";
 pub const CAPTURE_VAR: &str = "REIMS_VGPU_WINDOW_CAPTURE";
 /// The fixed guest mode switch's variable.
 pub const FIXED_MODE_VAR: &str = "REIMS_VGPU_WINDOW_FIXED_MODE";
+/// The extra release shortcut for Windows and Linux SDL windows.
+pub const RELEASE_KEYS_VAR: &str = "REIMS_VGPU_WINDOW_RELEASE_KEYS";
+/// The same shortcut supplied through the Reims-Go capture shortcut plugin.
+const PLUGIN_RELEASE_KEYS_VAR: &str = "REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_KEYS";
+/// The plugin's switch for releasing input when the mouse leaves the window.
+const PLUGIN_RELEASE_ON_LEAVE_VAR: &str = "REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_RELEASE_ON_LEAVE";
 
 /// Whether the window may grab the keyboard and lock the game pointer by default.
 pub const CAPTURE_DEFAULT: bool = true;
@@ -48,6 +57,10 @@ pub struct Settings {
     pub capture: bool,
     /// Keep offering the configured guest resolution instead of following the window's pixels.
     pub fixed_mode: bool,
+    /// Additional release shortcut text for the SDL window.
+    pub release_keys: Option<String>,
+    /// Release input when the mouse leaves the SDL window.
+    pub release_on_leave: bool,
 }
 
 impl Default for Settings {
@@ -58,6 +71,8 @@ impl Default for Settings {
             window_impl: WindowImpl::AppKit,
             capture: CAPTURE_DEFAULT,
             fixed_mode: false,
+            release_keys: None,
+            release_on_leave: false,
         }
     }
 }
@@ -131,6 +146,10 @@ pub fn settings() -> &'static Settings {
             window_impl: parse_impl(var(IMPL_VAR).as_deref()),
             capture: parse_capture(var(CAPTURE_VAR).as_deref()),
             fixed_mode: parse_fixed_mode(var(FIXED_MODE_VAR).as_deref()),
+            release_keys: var(RELEASE_KEYS_VAR).or_else(|| var(PLUGIN_RELEASE_KEYS_VAR)),
+            release_on_leave: var(PLUGIN_RELEASE_ON_LEAVE_VAR)
+                .as_deref()
+                .is_some_and(parse_switch),
             ..parse(borderless.as_deref(), screens.as_deref())
         }
     })
