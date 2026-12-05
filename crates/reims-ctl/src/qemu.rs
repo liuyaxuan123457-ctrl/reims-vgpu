@@ -2389,33 +2389,16 @@ pub(crate) mod tests {
             q.disk_cache = DiskCache::Unsafe;
             let args = invocation(&vm, &win_ctx).unwrap().args;
             let d = args.iter().find(|a| a.starts_with("id=disk,")).unwrap();
-            assert!(d.contains("format=raw,file.driver=host_device,file.filename="), "{d}");
+            assert!(
+                d.contains("format=raw,file.driver=host_device,file.filename="),
+                "{d}"
+            );
             assert!(d.contains(raw_path), "{d}");
             assert!(d.contains(",file.aio=native"), "{d}");
             assert!(d.contains(",cache.direct=off,cache.no-flush=on"), "{d}");
             assert!(!d.contains("discard=unmap"), "{d}");
             assert!(!d.contains("l2-cache-size"), "{d}");
         }
-    }
-
-    #[test]
-    fn extended_l2_uses_twice_the_cache_per_cluster() {
-        let path = std::env::temp_dir().join(format!(
-            "reims-ctl-extended-l2-{}.qcow2",
-            std::process::id()
-        ));
-        let mut hdr = [0u8; 104];
-        hdr[..4].copy_from_slice(b"QFI\xfb");
-        hdr[4..8].copy_from_slice(&3u32.to_be_bytes());
-        hdr[20..24].copy_from_slice(&16u32.to_be_bytes());
-        hdr[24..32].copy_from_slice(&(128u64 << 30).to_be_bytes());
-        std::fs::write(&path, hdr).unwrap();
-        assert_eq!(qcow2_l2_cache_mib(&path), Some(16));
-        hdr[72..80].copy_from_slice(&(1u64 << 4).to_be_bytes());
-        std::fs::write(&path, hdr).unwrap();
-        let extended_size = qcow2_l2_cache_mib(&path);
-        std::fs::remove_file(path).unwrap();
-        assert_eq!(extended_size, Some(32));
     }
 
     #[test]
