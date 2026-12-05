@@ -442,7 +442,15 @@ impl Shell {
                 // SDL's cursor is the process's: another window may have hidden it.
                 self.over_image = false;
                 self.refresh_cursor();
-                false
+                #[cfg(not(target_os = "macos"))]
+                let held_changed = if k == SDL_EVENT_WINDOW_MOUSE_LEAVE.0 {
+                    self.input.mouse_left()
+                } else {
+                    self.input.mouse_entered()
+                };
+                #[cfg(target_os = "macos")]
+                let held_changed = false;
+                held_changed
             }
             k if k == SDL_EVENT_DROP_BEGIN.0 => {
                 self.drop_batch.begin();

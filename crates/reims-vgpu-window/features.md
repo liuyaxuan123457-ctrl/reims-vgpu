@@ -27,6 +27,8 @@ them; its `manual` checks are on a Linux host's guest boot.
 | `resolution=2560x1600` | the mode the window opens for, and the guest is offered until the window's pixels are known (QEMU's reims-graphics-pci property; 1920x1080 by default); with several displays, every window's |
 | `displays=2` | the reims-graphics device's displays, 1 to 4, a window each (QEMU's reims-graphics-pci property; 1 by default) |
 | `REIMS_VGPU_WINDOW_IMPL=sdl` | macOS, built with the `macos-sdl` feature (on by default): SDL3's window in place of AppKit's ("On macOS through SDL3" below) |
+| `REIMS_VGPU_WINDOW_RELEASE_KEYS=Ctrl+Shift+F12` | additional release shortcut for SDL windows on Windows and Linux; when unset, `REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_KEYS` can supply it |
+| `REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_RELEASE_ON_LEAVE=1` | on Windows and Linux, release the keyboard grab while the mouse is out of the SDL window |
 
 Unset or unparsable values give the defaults below.
 `test: env::unset_or_unparsable_values_are_the_defaults`,
@@ -833,6 +835,19 @@ runtime's own device. The switches above apply, and `resolution=` too.
   GNOME asks once whether the window may take its shortcuts, the answer
   kept for the installed app's entry, and Super+Escape gives GNOME its
   shortcuts until the window is focused again)
+- An additional release shortcut uses at least one modifier and one to three
+  ordinary keys, and releases as the release chord does. The title names it
+  in place of the chord, which still works. An empty or invalid setting
+  leaves the chord alone.
+  `test: native::sdl_thread::input::a_custom_shortcut_releases_the_grab_and_keeps_its_last_key`,
+  `test: native::sdl_thread::input::a_custom_shortcut_can_hold_two_regular_keys`,
+  `test: native::sdl_thread::input::an_invalid_shortcut_keeps_the_default`
+- With release on mouse leave on, the mouse leaving the window lifts the held
+  keys and buttons and releases the keyboard grab until the mouse comes back
+  or the window next gains the keyboard. The setting also turns off a game's
+  pointer lock and a drag gone on onto another display.
+  `test: native::sdl_thread::input::the_mouse_leaving_releases_the_grab_until_it_returns_when_enabled`,
+  `manual` (move the pointer out of the window and back)
 - Scrolling: the wheel's notches, or, where the host takes smooth
   scrolling, its lines at 10 points each, in no gesture (SDL gives no
   phases); the guest gets the device's own direction.
