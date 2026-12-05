@@ -169,6 +169,8 @@ pub struct Ctx {
     /// The host CPU's brand string ([`crate::host::cpu_brand`]), which an x86-64 guest's CPU
     /// gives as its own (`model-id`); None where the host gives none.
     pub cpu_brand: Option<String>,
+    /// Whether this Windows QEMU has the repaired native block AIO backend.
+    pub win32_native_aio: bool,
     /// Whether QEMU's own window can open ([`crate::host::has_screen`]).
     pub screen: bool,
     /// Whether the start is headless (`reims-ctl start --headless`): it opens no window, and
@@ -451,31 +453,72 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         ),
     ]);
     push(&["-device", "ide-hd,bus=sata.2,drive=opencore,bootindex=1"]);
-    let mut disk = format!(
-        "id=disk,if=none,format={},file={}",
-        c.disk_format.as_str(),
-        optp(&vm.disk())
-    );
+    let disk_path = vm.disk();
+    let is_raw_dev = crate::vm::is_windows_raw_device(&disk_path);
+    let mut disk = if is_raw_dev {
+        format!(
+            "id=disk,if=none,format=raw,file.driver=host_device,file.filename={}",
+            optp(&disk_path)
+        )
+    } else {
+        format!(
+            "id=disk,if=none,format={},file={}",
+            c.disk_format.as_str(),
+            optp(&disk_path)
+        )
+    };
     // The qcow2 image's L2 cache, its table of where each cluster is, up to 32 MiB, which maps
     // 256 GiB of a disk of 64 KiB clusters (qemu-img's default, which a new disk has). QEMU's own
     // limit is 32 MiB on Linux and 8 MiB elsewhere, which maps 64 GiB, half a new 128 GiB disk:
     // on Windows a guest access whose table has left the cache reads it from the image again.
     // QEMU takes the smaller of this and what the image's size needs (block/qcow2.c,
     // `read_cache_sizes`), so a smaller disk keeps a smaller cache.
-    if c.disk_format == crate::vm::ImageFormat::Qcow2 {
+    if !is_raw_dev && c.disk_format == crate::vm::ImageFormat::Qcow2 {
         disk.push_str(",l2-cache-size=32M");
     }
-    // An install's flushes, which the module's doc measures, are dropped while the installer is
-    // attached.
-    if q.installer.is_some() {
-        disk.push_str(",cache.no-flush=on");
+    if ctx.win32_native_aio
+        && matches!(
+            q.disk_controller,
+            DiskController::Nvme | DiskController::Virtio
+        )
+    {
+        if is_raw_dev {
+            disk.push_str(",file.aio=native");
+        } else {
+            disk.push_str(",aio=native");
+        }
     }
+    match q.disk_cache {
+        crate::vm::DiskCache::Default => {
+            // An install's flushes, which the module's doc measures, are dropped while the
+            // installer is attached.
+            if q.installer.is_some() {
+                disk.push_str(",cache.no-flush=on");
+            }
+        }
+        crate::vm::DiskCache::Writeback => {
+            disk.push_str(",cache.direct=off");
+            if q.installer.is_some() {
+                disk.push_str(",cache.no-flush=on");
+            }
+        }
+        crate::vm::DiskCache::None => {
+            disk.push_str(",cache.direct=on");
+            if q.installer.is_some() {
+                disk.push_str(",cache.no-flush=on");
+            }
+        }
+        crate::vm::DiskCache::Unsafe => {
+            disk.push_str(",cache.direct=off,cache.no-flush=on");
+        }
+    }
+    let discard_opt = if is_raw_dev { "" } else { ",discard=unmap" };
     match q.disk_controller {
         // `discard=unmap` passes the guest's TRIMs to the image, which frees their space. QEMU's
         // NVMe controller needs a serial, and without an address takes slot 3, virtio-net's.
         DiskController::Nvme => push(&[
             "-drive",
-            &format!("{disk},discard=unmap"),
+            &format!("{disk}{discard_opt}"),
             "-device",
             "nvme,drive=disk,serial=reims-ctl,addr=0xa",
         ]),
@@ -492,7 +535,7 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             "-object",
             "iothread,id=io0",
             "-drive",
-            &format!("{disk},discard=unmap"),
+            &format!("{disk}{discard_opt}"),
             "-device",
             "virtio-blk-pci,drive=disk,iothread=io0,addr=0x6",
         ]),
@@ -953,6 +996,7 @@ pub(crate) mod tests {
                     cpu_model: default_cpu_model(),
                     cpu_flags: default_cpu_flags(),
                     disk_controller: DiskController::Ahci,
+                    disk_cache: crate::vm::DiskCache::Default,
                     disk_port: 3,
                 }),
                 vmapple: None,
@@ -980,6 +1024,7 @@ pub(crate) mod tests {
             smbios_error_correction: Some(3),
             smbios_memory_slots: None,
             cpu_brand: None,
+            win32_native_aio: false,
             screen: true,
             headless: false,
             graphics_rom: "/d/firmware/ReimsGraphics-0123456789abcdef.rom".into(),
@@ -2229,6 +2274,131 @@ pub(crate) mod tests {
                  discard=unmap"
             ]
         ));
+    }
+
+    #[test]
+    fn only_patched_windows_qemu_gets_native_aio_on_the_system_disk() {
+        let mut vm = q35_vm();
+        for controller in [
+            DiskController::Nvme,
+            DiskController::Virtio,
+            DiskController::Ahci,
+        ] {
+            vm.config.q35.as_mut().unwrap().disk_controller = controller;
+            for supported in [false, true] {
+                let c = Ctx {
+                    win32_native_aio: supported,
+                    ..ctx(Host {
+                        os: Os::Windows,
+                        ..linux()
+                    })
+                };
+                let args = invocation(&vm, &c).unwrap().args;
+                let disk = args.iter().find(|arg| arg.starts_with("id=disk,")).unwrap();
+                assert_eq!(
+                    disk.split(',').any(|opt| opt == "aio=native"),
+                    supported
+                        && matches!(controller, DiskController::Nvme | DiskController::Virtio),
+                );
+                assert!(args.iter().filter(|arg| arg.contains("aio=native")).count() <= 1);
+                assert!(!disk.contains("cache.no-flush"));
+            }
+        }
+    }
+
+    #[test]
+    fn disk_cache_modes_emit_expected_qemu_drive_options() {
+        use crate::vm::{DiskCache, ImageFormat};
+        for fmt in [ImageFormat::Qcow2, ImageFormat::Raw] {
+            let mut vm = q35_vm();
+            vm.config.disk_format = fmt;
+            vm.config.disk = if fmt == ImageFormat::Raw {
+                "disk.img".into()
+            } else {
+                "disk.qcow2".into()
+            };
+            vm.config.q35.as_mut().unwrap().disk_controller = DiskController::Nvme;
+            let c = Ctx {
+                win32_native_aio: true,
+                ..ctx(Host {
+                    os: Os::Windows,
+                    ..linux()
+                })
+            };
+
+            vm.config.q35.as_mut().unwrap().disk_cache = DiskCache::Default;
+            let d = invocation(&vm, &c)
+                .unwrap()
+                .args
+                .into_iter()
+                .find(|a| a.starts_with("id=disk,"))
+                .unwrap();
+            assert!(!d.contains("cache.direct"), "{d}");
+            assert!(!d.contains("cache.no-flush"), "{d}");
+
+            vm.config.q35.as_mut().unwrap().disk_cache = DiskCache::Writeback;
+            let d = invocation(&vm, &c)
+                .unwrap()
+                .args
+                .into_iter()
+                .find(|a| a.starts_with("id=disk,"))
+                .unwrap();
+            assert!(d.contains(",cache.direct=off"), "{d}");
+            assert!(!d.contains("cache.no-flush"), "{d}");
+
+            vm.config.q35.as_mut().unwrap().disk_cache = DiskCache::None;
+            let d = invocation(&vm, &c)
+                .unwrap()
+                .args
+                .into_iter()
+                .find(|a| a.starts_with("id=disk,"))
+                .unwrap();
+            assert!(d.contains(",cache.direct=on"), "{d}");
+            assert!(!d.contains("cache.no-flush"), "{d}");
+
+            vm.config.q35.as_mut().unwrap().disk_cache = DiskCache::Unsafe;
+            let d = invocation(&vm, &c)
+                .unwrap()
+                .args
+                .into_iter()
+                .find(|a| a.starts_with("id=disk,"))
+                .unwrap();
+            assert!(d.contains(",cache.direct=off,cache.no-flush=on"), "{d}");
+        }
+    }
+
+    #[test]
+    fn windows_raw_partition_uses_host_device_with_native_aio() {
+        use crate::vm::{DiskCache, ImageFormat};
+        let win_ctx = Ctx {
+            win32_native_aio: true,
+            ..ctx(Host {
+                os: Os::Windows,
+                ..linux()
+            })
+        };
+        for raw_path in [
+            r"\\?\Volume{11111111-2222-3333-4444-555555555555}",
+            r"\\.\PhysicalDrive2",
+        ] {
+            let mut vm = q35_vm();
+            vm.config.disk = raw_path.into();
+            vm.config.disk_format = ImageFormat::Raw;
+            let q = vm.config.q35.as_mut().unwrap();
+            q.disk_controller = DiskController::Nvme;
+            q.disk_cache = DiskCache::Unsafe;
+            let args = invocation(&vm, &win_ctx).unwrap().args;
+            let d = args.iter().find(|a| a.starts_with("id=disk,")).unwrap();
+            assert!(
+                d.contains("format=raw,file.driver=host_device,file.filename="),
+                "{d}"
+            );
+            assert!(d.contains(raw_path), "{d}");
+            assert!(d.contains(",file.aio=native"), "{d}");
+            assert!(d.contains(",cache.direct=off,cache.no-flush=on"), "{d}");
+            assert!(!d.contains("discard=unmap"), "{d}");
+            assert!(!d.contains("l2-cache-size"), "{d}");
+        }
     }
 
     #[test]

@@ -92,6 +92,7 @@ pub struct Spec {
     pub ssh_port: Option<u16>,
     pub mac: Option<String>,
     // q35
+    pub disk_cache: Option<DiskCache>,
     /// macOS to download from Apple, for the installer.
     pub macos: Option<Download>,
     pub opencore: Option<PathBuf>,
@@ -119,6 +120,7 @@ impl Spec {
             network: true,
             ssh_port: None,
             mac: None,
+            disk_cache: None,
             macos: None,
             opencore: None,
             installer: None,
@@ -224,13 +226,28 @@ pub fn create_with(
     check_free(&dir)?;
     // What was given is checked before the slow steps: a download, a disk's copy.
     let mut foreign = None;
-    if let Some(DiskSource::Existing { path, .. }) = &spec.disk {
-        if !path.is_file() {
-            bail!("the disk {} does not exist", path.display());
+    let is_raw_dev = matches!(
+        &spec.disk,
+        Some(DiskSource::Existing { path, .. }) if crate::vm::is_windows_raw_device(path)
+    );
+    if let Some(DiskSource::Existing { path, mode }) = &spec.disk {
+        if crate::vm::is_windows_raw_device(path) {
+            if *mode != ImportMode::InPlace {
+                bail!(
+                    "raw Windows disk/partition {} can only be used in-place (--disk-mode in-place)",
+                    path.display()
+                );
+            }
+        } else {
+            if !path.is_file() {
+                bail!("the disk {} does not exist", path.display());
+            }
+            foreign = foreign_disk(path, profile)?;
         }
-        foreign = foreign_disk(path, profile)?;
     }
-    check_disk_fits(&spec, &dir, foreign.as_ref())?;
+    if !is_raw_dev {
+        check_disk_fits(&spec, &dir, foreign.as_ref())?;
+    }
     if let (Some(f), Some(DiskSource::Existing { path, .. })) = (&foreign, &spec.disk) {
         check_room(f, path, &dir)?;
     }
@@ -1409,6 +1426,7 @@ fn make_q35(
         cpu_model: default_cpu_model(),
         cpu_flags: default_cpu_flags(),
         disk_controller: DiskController::Ahci,
+        disk_cache: spec.disk_cache.unwrap_or_default(),
         disk_port: 3,
     });
     Ok(Vm {
@@ -1424,6 +1442,15 @@ fn import_disk(
     stem: &str,
     progress: &mut dyn FnMut(&str),
 ) -> Result<(PathBuf, ImageFormat)> {
+    if crate::vm::is_windows_raw_device(src) {
+        if mode != ImportMode::InPlace {
+            bail!(
+                "raw Windows disk/partition {} can only be used in-place (--disk-mode in-place)",
+                src.display()
+            );
+        }
+        return Ok((src.to_path_buf(), ImageFormat::Raw));
+    }
     if !src.is_file() {
         bail!("the disk {} does not exist", src.display());
     }

@@ -378,9 +378,15 @@ fn preflight_on(vm: &Vm, host: Host, kernel: &dyn Fn() -> Option<(u32, u32)>) ->
         }
         Ok(())
     };
-    need(&vm.disk(), "the disk")?;
-    crate::create::check_disk_format(&vm.disk(), c.profile, crate::create::MAKE_A_VM_OF_THE_COPY)?;
-    crate::create::check_image_fits(&vm.disk(), c.disk_format)?;
+    if !crate::vm::is_windows_raw_device(&vm.disk()) {
+        need(&vm.disk(), "the disk")?;
+        crate::create::check_disk_format(
+            &vm.disk(),
+            c.profile,
+            crate::create::MAKE_A_VM_OF_THE_COPY,
+        )?;
+        crate::create::check_image_fits(&vm.disk(), c.disk_format)?;
+    }
     match c.profile {
         Profile::Q35X86_64 => {
             let q = c.q35.as_ref().unwrap();
@@ -973,6 +979,7 @@ pub fn context(vm: &Vm, host: Host) -> Result<Ctx> {
     let smbios_memory_type = smbios_memory_type(vm, &qemu);
     let smbios_error_correction = smbios_error_correction(vm, &qemu);
     let smbios_memory_slots = smbios_memory_slots(vm, &qemu);
+    let win32_native_aio = win32_native_aio(vm, host, &qemu);
     Ok(Ctx {
         host,
         qemu,
@@ -985,6 +992,7 @@ pub fn context(vm: &Vm, host: Host) -> Result<Ctx> {
         smbios_error_correction,
         smbios_memory_slots,
         cpu_brand: crate::host::cpu_brand(),
+        win32_native_aio,
         screen,
         headless: false,
         graphics_rom: graphics_rom(vm)?,
@@ -1044,6 +1052,14 @@ fn smbios_memory_slots(vm: &Vm, qemu: &Path) -> Option<crate::reims_util::Memory
     crate::reims_util::model_memory_slots(&config.identity().ok()?.model)
 }
 
+/// A version number alone does not distinguish the fixed Windows block backend.
+fn win32_native_aio(vm: &Vm, host: Host, qemu: &Path) -> bool {
+    host.os == Os::Windows
+        && vm.config.profile == Profile::Q35X86_64
+        && crate::install::qemu_version(qemu)
+            .is_some_and(|version| version.ends_with(" [reims-win32-native-aio]"))
+}
+
 /// The option ROM of reims-vgpu's own device, written into the data directory for an x86-64 VM
 /// on it ([`crate::prebuilt::graphics_rom`]); an empty path, which no command names, for another
 /// VM. An arm64 VM's device has no option ROM: Ambrosia drives it with its module.
@@ -1094,6 +1110,7 @@ pub fn invocation_for_print(vm: &Vm, host: Host) -> Result<Invocation> {
         let smbios_memory_type = smbios_memory_type(vm, &qemu);
         let smbios_error_correction = smbios_error_correction(vm, &qemu);
         let smbios_memory_slots = smbios_memory_slots(vm, &qemu);
+        let win32_native_aio = win32_native_aio(vm, host, &qemu);
         Ctx {
             host,
             qemu,
@@ -1106,6 +1123,7 @@ pub fn invocation_for_print(vm: &Vm, host: Host) -> Result<Invocation> {
             smbios_error_correction,
             smbios_memory_slots,
             cpu_brand: crate::host::cpu_brand(),
+            win32_native_aio,
             screen: crate::host::has_screen(&vm.config.extra_env),
             headless: false,
             graphics_rom: graphics_rom(vm).unwrap_or_else(|_| crate::prebuilt::graphics_rom_path()),

@@ -244,6 +244,73 @@ impl DiskController {
     }
 }
 
+/// Host cache policy for an x86-64 VM's system disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiskCache {
+    /// QEMU's default (`writeback` with flushes forwarded to the host, except
+    /// during installation when `cache.no-flush=on` is added automatically).
+    #[default]
+    Default,
+    /// Host page cache enabled (`cache.direct=off`), guest flushes forwarded.
+    Writeback,
+    /// Bypass host page cache (`cache.direct=on`), guest flushes forwarded.
+    None,
+    /// Host page cache enabled and guest flushes ignored (`cache.direct=off,cache.no-flush=on`).
+    Unsafe,
+}
+
+impl DiskCache {
+    pub const ALL: [DiskCache; 4] = [
+        DiskCache::Default,
+        DiskCache::Writeback,
+        DiskCache::None,
+        DiskCache::Unsafe,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            DiskCache::Default => "default",
+            DiskCache::Writeback => "writeback",
+            DiskCache::None => "none",
+            DiskCache::Unsafe => "unsafe",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<DiskCache> {
+        let low = s.trim().to_ascii_lowercase();
+        DiskCache::ALL
+            .into_iter()
+            .find(|c| c.id() == low)
+            .with_context(|| format!("disk cache is default, writeback, none or unsafe, not {s:?}"))
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == DiskCache::Default
+    }
+}
+
+/// Reports whether `path` is a Windows raw physical disk or volume/partition
+/// device path (`\\.\PhysicalDriveN`, `\\.\HarddiskVolumeN`,
+/// `\\.\HarddiskNPartitionM`, `\\.\Volume{...}`, or `\\?\Volume{...}`),
+/// excluding extended-length regular file paths like `\\?\D:\...`.
+pub fn is_windows_raw_device(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('/', "\\");
+    let rest = if let Some(r) = norm.strip_prefix(r"\\.\") {
+        r
+    } else if let Some(r) = norm.strip_prefix(r"\\?\") {
+        let low = r.to_ascii_lowercase();
+        return low.starts_with("volume{");
+    } else {
+        return false;
+    };
+    let low = rest.to_ascii_lowercase();
+    low.starts_with("physicaldrive")
+        || low.starts_with("harddiskvolume")
+        || low.starts_with("harddisk")
+        || low.starts_with("volume{")
+}
+
 /// reims-vgpu's displays, one by default and up to [`DISPLAYS_MAX`], each in a window of its own:
 /// each window opens at its display's size of the resolution ([`Display::window_sizes`]) and keeps
 /// the size the person gives it, which its display follows, at the refresh rate of the host
@@ -558,6 +625,9 @@ pub struct Q35 {
     /// installer may boot instead.
     #[serde(default, skip_serializing_if = "DiskController::is_ahci")]
     pub disk_controller: DiskController,
+    /// Host I/O cache mode for the system disk.
+    #[serde(default, skip_serializing_if = "DiskCache::is_default")]
+    pub disk_cache: DiskCache,
     /// The system disk's AHCI port, on [`DiskController::Ahci`]: 3, after OpenCore's 2.
     #[serde(default = "default_disk_port")]
     pub disk_port: u32,
@@ -991,6 +1061,10 @@ impl Vm {
     }
 
     pub fn disk(&self) -> PathBuf {
+        if is_windows_raw_device(&self.config.disk) {
+            let s = self.config.disk.to_string_lossy().replace('/', "\\");
+            return PathBuf::from(s.trim_end_matches('\\'));
+        }
         self.path(&self.config.disk)
     }
 
@@ -1411,6 +1485,7 @@ pub(crate) mod tests {
                 cpu_model: default_cpu_model(),
                 cpu_flags: default_cpu_flags(),
                 disk_controller: DiskController::Nvme,
+                disk_cache: DiskCache::Default,
                 disk_port: 3,
             }),
             vmapple: None,
