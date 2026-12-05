@@ -43,6 +43,10 @@ pub fn home() -> PathBuf {
 /// after a `\`; elsewhere as it is.
 pub fn native(p: PathBuf) -> PathBuf {
     if cfg!(windows) {
+        if crate::vm::is_windows_raw_device(&p) {
+            let s = p.to_string_lossy().replace('/', "\\");
+            return PathBuf::from(s.trim_end_matches('\\'));
+        }
         p.components().collect()
     } else {
         p
