@@ -5,9 +5,10 @@
 //! - **Counts by code** ([`count_kind`], [`count_kind_by`], [`count_made`]): kinds the library
 //!   counts outside rt's own metrics, each under a code of its own, which the counts line
 //!   carries ([`degradation_counts`], [`write_counts`]): `reims-vgpu: degradation counts: <code>
-//!   <n>, ...`, written at a device's reset, at the process's exit ([`crate::exit_gate`]) and
+//!   <n>, ...`, written at a device's reset, at the process's exit ([`crate::exit_gate`]),
 //!   when the host asks (`reims-vgpu`'s `GraphicsDevice::write_counts`, the C API's
-//!   `rvg_write_counts`). It is the line a boot's degradations are read from
+//!   `rvg_write_counts`), and again every [`COUNTS_REWRITE`] where they changed
+//!   ([`write_changed_counts`]). It is the line a boot's degradations are read from
 //!   (docs/conventions.md). A kind's line is its caller's to log, once per kind.
 //! - **Out of host memory** (`out_of_host_memory`, on Linux and Windows): a map, a file or
 //!   memory the host refused for want of mappings, files, memory or commit charge where Metal's
@@ -88,9 +89,8 @@ fn dies(sel: &'static str, line: &str) -> ! {
     )
 }
 
-/// The death of a send at which Metal reads `what` at a NULL or near-NULL address, in the zero
-/// region every arm64 macOS executable maps (`__PAGEZERO`, below core's `ZERO_REGION_END`), where
-/// the read ends the process with a segmentation fault.
+/// The death of a send at which Metal reads `what` at a NULL or near-NULL address, below the
+/// host's `ZERO_REGION_END`, where the read ends the process with a segmentation fault.
 pub fn metal_reads_near_null(sel: &'static str, what: &str) -> ! {
     fatal_with_detail(
         DeathId::Platform {
@@ -149,7 +149,9 @@ pub fn out_of_host_memory_count() -> u64 {
     OUT_OF_HOST_MEMORY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The kinds counted by code ([`count_kind`], [`count_kind_by`]), each with how many times:
+/// The kinds counted by code ([`count_kind`], [`count_kind_by`]), each with how many times. The
+/// register of the codes and what each counts is docs/conventions.md ("Each degradation is logged
+/// once per boot, then counted"), and this list mirrors it:
 /// `reims-vgpu`'s, as its reims-graphics device tells it of its completion rings
 /// (`control-ring-full`, `control-ring-post-waited`, `vblank-dropped`, `queue-ring-full`,
 /// `queue-ring-post-waited`), as its decoder keeps a buffer dealt to two threads whole
@@ -157,18 +159,45 @@ pub fn out_of_host_memory_count() -> u64 {
 /// pipelines to its compile threads (`dispatch-prepass-handed`), hands none for a dispatch the
 /// platform would make nothing for (`dispatch-prepass-no-variant`), leaves those past a buffer's
 /// most to its walk (`dispatch-prepass-past-most`), drops those no thread took by the walk's end
-/// (`dispatch-prepass-dropped`) and the walk's end waits for those being made
+/// (`dispatch-prepass-dropped`), makes on the walk those no thread took
+/// (`dispatch-prepass-made-on-walk`) and the walk's end waits for those being made
 /// (`dispatch-prepass-waited`, its nanoseconds waited, `dispatch-prepass-wait-ns`, and the longest
 /// wait, `dispatch-prepass-wait-max-ns`), as it makes a no-copy buffer over pages their process
-/// maps read-only (`read-only-pages-buffers`, and their bytes' KiB, `read-only-pages-kib`), and as
+/// maps read-only (`read-only-pages-buffers`, and their bytes' KiB, `read-only-pages-kib`), and a
+/// copy or a fill writes such a buffer over the pages themselves (`read-only-pages-writes`), and as
 /// it makes a no-copy buffer (`no-copy-buffers`) and the guest notes that one's identity escaped,
 /// by the act that noted it (`buffer-escaped-gpu-address`, `-argument-encoder`, `-resource-id`,
 /// `-residency-set`), one over a copy of its pages counted too (`buffer-escaped-read-only-pages`),
-/// with each command buffer begun of a process that holds such a copy (`escaped-copy-commits`),
+/// with each command buffer begun of a process that holds such a copy (`escaped-copy-commits`), and
+/// as its decoder drops what names an object whose posted create the host refused
+/// (`refused-object-named`) or an `UPLOADS_WRITTEN` record (`uploads-written-dropped`), makes a
+/// `Managed` texture two copies on unified memory (`managed-texture-two-copies`), answers a dynamic
+/// library's create other than OK (`dynamic-library-create-failed`) and makes no function handle
+/// (`function-handle-unmade`), fails a pipeline create's finish (`pipeline-finish-failed`),
+/// answers refused a compute pipeline create held for its stage's fill (`stage-create-refused`)
+/// and carries out no message a raise kept it from (`decode-faulted`), and as a pages block's runs
+/// meet another live block's (`pages-block-overlaps`, and the most live at once,
+/// `pages-block-overlaps-live-most`), the platform refuses a copy of the surfaces' device caches'
+/// own (`surface-copy-refused`) or a writers' fence update (`surface-fence-refused`) and the
+/// decoder a deferred block's `SURFACE_PAGES` (`surface-carry-refused`, and their bytes,
+/// `surface-carry-refused-bytes`), the platform refuses the display's view, colour table or frame
+/// (`display-view-refused`, `display-table-refused`, `display-frame-refused`), a ring-0 answer
+/// goes on its ring a frame or more late over a make (`slow-answer-over-make`, and the longest,
+/// `slow-answer-over-make-max-ns`) or meets the dispatches' first-use waits
+/// (`slow-answer-first-use-waits`, of `rt-first-use-variant-waits`), pipeline creates' replies
+/// are posted (`pipeline-create-replies`, with their nanoseconds, `pipeline-create-reply-ns`, the
+/// longest, `pipeline-create-reply-max-ns`, those of 16.7 ms or more,
+/// `pipeline-create-replies-over-16ms`, and the waits' union, `pipeline-create-waiting-ns`), the
+/// pool's host memory is refused (`pool-host-memory-refused`) and its takes and zeroer work
+/// (`pool-take-*`, `pool-zero*`, `pool-zeroed-ahead-bytes`: `reims-vgpu`'s `pool`),
 /// and as its VA-API video on the rt platform on Windows lands a picture by the CPU's copy, the
 /// GPU's copy declined (`rt-video-gpu-copy-declined`), and draws a picture into a cache's planes
 /// over Direct3D 11 textures there (`video-pictures-drawn`, and their crops' KiB,
 /// `video-drawn-kib`) or fails to, the CPU's copy landing it instead (`video-pictures-undrawn`),
+/// and as a draw or a clear into such planes waits by polling its fence's value, the wait on the
+/// fence's event failed (`video-drawn-waits-polled`), or on an event query, its signal of the
+/// fence refused (`video-drawn-waits-queried`), or is answered only in the hold past the device's
+/// deadline (`video-drawn-waits-held`),
 /// and as such a cache's surface uses a spare made ahead
 /// (`video-drawn-spares-used`) or makes its own (`video-drawn-spares-missed`), waits for the
 /// spare being made for it (`video-drawn-spares-waited`, its nanoseconds waited,
@@ -178,25 +207,57 @@ pub fn out_of_host_memory_count() -> u64 {
 /// output's device caches from a scratch the driver's video processing wrote
 /// (`video-pictures-gpu-copied`, and their crops' KiB, `video-gpu-copied-kib`), and as its
 /// NVDEC video on Linux writes a VideoToolbox decoder's 4:4:4 picture into its surface's two
-/// planes on the GPU (`video-pictures-gpu-gathered`), and as its video on Linux writes such a
+/// planes on the GPU (`video-pictures-gpu-gathered`) or such a pass ends in an error
+/// (`video-gpu-gathers-failed`), and as its video on Linux writes such a
 /// decoder's picture into its surface's two planes on the CPU from a host surface of another
-/// layout (`video-pictures-cpu-converted`), and as its video session's picture does not land after its command buffer
-/// completed at its decode, the session's next decode failing in its stead
-/// (`video-landing-failure-carried`); the rt platform's surfaces over Direct3D 11 textures on
-/// Windows, made (`rt-d3d11-surfaces`) and refused (`rt-refused-d3d11-surface`); and the objects
-/// made, live at once and imported by the kind of make ([`MadeCodes`], [`count_made`]), and, on a
-/// platform that keeps a pin only in its known blocks, the pins not kept by the kind of object
-/// (`rt-gpu-address-unpinned-<kind>`) and the textures placed at the guest's own pick
-/// (`rt-texture-address-guest-pick`); and its contexts' Private takes by cause, those that
-/// waited behind their context's earlier take (`private-take-queued`) and those their worker
-/// took from the source (`private-take-sourced`, with the source's time in microseconds,
-/// `private-take-sourced-us`), those of them longer than the guest's 16 MiB block, an object's
-/// own span (`private-take-span`, with the source's time, `private-take-span-us`), with the
-/// longest a take held the thread that carried it out (`private-take-lane-us-most`); and the
-/// `Managed` buffers' creates at their CPU copies' addresses that the platform made at others,
-/// where they are kept (`managed-at-copy-unkept`); and, on Linux with glibc, the trims of the heap
-/// after heavy pipeline makes (`heap-trims`), their time in microseconds (`heap-trim-us`) and the
-/// resident KiB they handed back (`heap-trim-returned-kib`, `os/linux/heap_trim.rs`).
+/// layout (`video-pictures-cpu-converted`), and as its VideoToolbox video on a Mac host copies a
+/// picture into the guest's lent surface on the GPU (`video-vt-pictures-gpu-copied`, and its
+/// planes' rows' KiB, `video-vt-gpu-copied-kib`) or on the CPU (`video-vt-pictures-cpu-copied`),
+/// with each import of an IOSurface's memory made for a copy or kept from an earlier picture
+/// (`video-vt-surface-imports-made`, `video-vt-surface-imports-reused`),
+/// and as its video session's picture does not land after its command buffer completed at its
+/// decode, the session's next decode failing in its stead
+/// (`video-landing-failure-carried`), or, at the session's last decode, never told
+/// (`video-landing-failure-untold`), or fails to land while the hardware's work ran past its
+/// deadline, held until the device is done with it (`video-landing-stall-held`), with the planes of
+/// a failed picture whose cache's acquire the platform refused (`video-cache-acquire-refused`),
+/// with each picture a decode handed the guest by its class (`video-pictures-handed-landed`,
+/// `video-pictures-handed-failed`, `video-pictures-handed-undecoded`), and
+/// as its video's GPU work ends at a second wait that failed, a session's staging
+/// (`video-staging-ended`), a VideoToolbox decoder's 4:4:4 writes (`video-nvdec-gathers-ended`,
+/// `video-xyuv-gathers-ended`) or a VA-API decode session's GPU copies (`video-gpu-copies-ended`),
+/// and as its NVDEC decodes copy by the CPU a picture whose plane ran past what CUDA's
+/// registration of its memory pinned (`video-pictures-past-registration`),
+/// and as its decoder counts where a decode op's picture lands in a device cache made for the
+/// host's video, and why (`video-landing-surface-*`, `video-landing-buffer-*`: `reims-vgpu`'s
+/// `surface_cache::exported`, "The landing record"), and as its NVENC encodes upload a frame whose
+/// GPU copy the platform refused (`video-nvenc-copy-refused`), its encodes read a frame from its
+/// source's plane images (`video-encode-fills-from-plane`) and a VA-API encode's driver refuses
+/// its quality level (`video-encode-quality-level-adjusted`), and as VideoToolbox's paravirtual
+/// path's host gives lends back (`vt-lends-given-back`) or drops them held
+/// (`vt-lends-dropped-held`), refuses a `VT_MESSAGE` (`vt-message-refused`), a session reads no
+/// message (`vt-message-unread`), a decode or an encode fails (`vt-decode-failed`,
+/// `vt-encode-failed`), such a decode's answer is held for a stalled write
+/// (`vt-decode-stall-held`), the arm makes no encoder (`vt-encoder-open-failed`) and a running
+/// encoder takes no property set (`vt-encoder-property-refused`); the rt platform's surfaces over
+/// Direct3D 11 textures on Windows, made (`rt-d3d11-surfaces`) and refused
+/// (`rt-refused-d3d11-surface`); its stages' refusals of a make and a dispatch whose stage's
+/// compile is not in its store (`stage-unfilled-make`, `stage-unfilled-dispatch`) and the
+/// dispatches skipped after a stage's fill failed or breached (`stage-skipped-failed`,
+/// `stage-skipped-breached`: `rt_platform::stage`); and the objects made, live at once and imported
+/// by the kind of make ([`MadeCodes`], [`count_made`]), and, on a platform that keeps a pin only in
+/// its known blocks, the pins not kept by the kind of object (`rt-gpu-address-unpinned-<kind>`) and
+/// the textures placed at the guest's own pick (`rt-texture-address-guest-pick`); and its contexts'
+/// Private takes by cause, those that waited behind their context's earlier take
+/// (`private-take-queued`) and those their worker took from the source (`private-take-sourced`,
+/// with the source's time in microseconds, `private-take-sourced-us`), those of them longer than
+/// the guest's 16 MiB block, an object's own span (`private-take-span`, with the source's time,
+/// `private-take-span-us`), with the longest a take held the thread that carried it out
+/// (`private-take-lane-us-most`); and the `Managed` buffers' creates at their CPU copies' addresses
+/// that the platform made at others, where they are kept (`managed-at-copy-unkept`); and, on Linux
+/// with glibc, the trims of the heap after heavy pipeline makes (`heap-trims`), their time in
+/// microseconds (`heap-trim-us`) and the resident KiB they handed back (`heap-trim-returned-kib`,
+/// `os/linux/heap_trim.rs`).
 static COUNTED: crate::core::sync::Mutex<Vec<(&'static str, u64)>> =
     crate::core::sync::Mutex::new(Vec::new());
 
@@ -394,6 +455,28 @@ pub fn write_counts() {
         crate::rt_platform::device::fold_metrics();
         crate::rt_platform::diag::write();
     }
+    write_counts_line();
+}
+
+/// How long, at least, the library waits before it writes its counts line again where the counts
+/// changed since it last wrote it ([`write_changed_counts`], on `reims-vgpu`'s thread of them):
+/// a process killed or crashed writes nothing at its end, so the last counts in its log are at
+/// most this old then, where a reset, an ask or the exit did not write them later.
+pub const COUNTS_REWRITE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Writes the counts line ([`counts_line`]), rt's metrics folded in first, where it changed
+/// since it was last written, and nothing else: the repeats' line and rt's diagnostic lines,
+/// which a reset, the exit and an ask write with it ([`write_counts`]), each say what came since
+/// the last of them, and stay theirs. What `reims-vgpu`'s thread of the counts writes every
+/// [`COUNTS_REWRITE`].
+pub fn write_changed_counts() {
+    crate::rt_platform::device::fold_metrics();
+    write_counts_line();
+}
+
+/// Writes the counts line where it changed since it was last written, in one write, so the line
+/// never interleaves with another thread's.
+fn write_counts_line() {
     let Some(line) = counts_line(&degradation_counts()) else {
         return;
     };
@@ -401,7 +484,6 @@ pub fn write_counts() {
     if *written == line {
         return;
     }
-    // One write, so the line never interleaves with another thread's.
     let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
     *written = line;
 }
@@ -422,6 +504,20 @@ mod tests {
         count_kind(code);
         count_kind(code);
         assert_eq!(counted(), Some((code.to_owned(), 2)));
+    }
+
+    /// The counts line written again where the counts changed carries the change: a kind
+    /// counted since the last line is in the next one, with its count ([`write_changed_counts`]).
+    #[test]
+    fn a_change_of_the_counts_is_written_again() {
+        let code = "test-written-again";
+        let written = |n: u64| COUNTS_WRITTEN.lock().contains(&format!("{code} {n}"));
+        count_kind(code);
+        write_changed_counts();
+        let once = written(1);
+        count_kind(code);
+        write_changed_counts();
+        assert_eq!((once, written(2)), (true, true));
     }
 
     /// A kind counted by code is among the kinds counted ([`counted_kinds`]) with how many times

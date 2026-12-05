@@ -217,17 +217,11 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
         desc: &<FakePlatform as Platform>::TextureDescriptor,
     ) -> RaiseResult<SizeAndAlign> {
         let t = desc.desc();
-        let bytes = [t.height, t.depth, t.array_length, t.sample_count, 4]
-            .iter()
-            .fold(t.width, |a, b| a.wrapping_mul(*b));
         self.thr(
             Policy::Caught,
             "heapTextureSizeAndAlignWithDescriptor:",
             vec![Arg::obj(desc)],
-            || SizeAndAlign {
-                size: num::align_up_wrapping(bytes, 0x4000),
-                align: 0x4000,
-            },
+            || heap_texture_fit(&t),
         )
     }
 
@@ -372,8 +366,13 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
     }
 
     /// Logged and scripted under [`DMA_BUF_BUFFER`], as no selector of Metal's names it, with the
-    /// aligned byte after the length and options (0 for none); its buffer is
-    /// `newBufferWithLength:options:`'s, which exports nothing.
+    /// aligned byte after the length and options (0 for none). Where the world gives dma-buf
+    /// buffers memory (`World::give_dma_buf_memory`), on Linux, its bytes are a memfd's shared
+    /// mapping whatever its storage ([`dma_buf_backing`]), which its export hands out again
+    /// ([`Buffer::export_dma_buf`]); else its buffer is `newBufferWithLength:options:`'s, which
+    /// exports nothing.
+    ///
+    /// [`Buffer::export_dma_buf`]: crate::core::platform::resource::Buffer::export_dma_buf
     #[cfg(unix)]
     fn new_dma_buf_buffer_of_length_padding_unobserved(
         &self,
@@ -390,7 +389,7 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
                 Arg::U64(options),
                 Arg::U64(aligned_byte.unwrap_or(0)),
             ],
-            |w| new_buffer(w, length, options, Backing::Fresh, None),
+            |w| new_buffer(w, length, options, dma_buf_backing(w, length), None),
         )
     }
 
@@ -520,6 +519,19 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
         self.world().stages().fills().resume();
     }
 
+    /// Unlogged, as the world answers it: [`World::settle`], which waits only where a test holds
+    /// settles ([`World::hold_settles`]).
+    ///
+    /// [`World::settle`]: crate::core::testkit::objects::World::settle
+    /// [`World::hold_settles`]: crate::core::testkit::objects::World::hold_settles
+    fn settle(
+        &self,
+        bounds: crate::core::platform::device::SettleBounds,
+        waiting: &mut dyn FnMut(usize),
+    ) -> Result<crate::core::platform::device::Settled, String> {
+        self.world().settle(bounds, waiting)
+    }
+
     /// Unlogged, as the world answers it: [`World::answer_surface_pages`].
     ///
     /// [`World::answer_surface_pages`]: crate::core::testkit::objects::World::answer_surface_pages
@@ -553,16 +565,18 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
         &self,
         compute_function: Option<&<FakePlatform as Platform>::Function>,
     ) -> Result<Option<<FakePlatform as Platform>::ComputePipeline>, NsErrorText> {
+        let function = compute_function.and_then(|f| match &f.state().model {
+            Model::Names(names) => names.first().cloned(),
+            _ => None,
+        });
         fatal(self.make_or_error(
             Policy::Fatal,
             "newComputePipelineStateWithFunction:error:",
             vec![Arg::opt(compute_function)],
             |w| {
-                Some(new_pipeline::<kind::ComputePipeline>(
-                    w,
-                    Space::COMPUTE_PIPELINE,
-                    None,
-                ))
+                let made = new_pipeline::<kind::ComputePipeline>(w, Space::COMPUTE_PIPELINE, None);
+                made.with_model_mut(|m: &mut PipelineModel| m.function.clone_from(&function));
+                Some(made)
             },
         ))
     }
@@ -824,7 +838,7 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
     /// them ([`fold_options`]): memory of its own for a shared or managed heap.
     fn new_heap(&self, desc: &HeapDesc) -> RaiseResult<HeapMade<FakePlatform>> {
         let opts = fold_options(&desc.options);
-        let (size, pinned) = (desc.size, desc.pinned_gpu_address);
+        let (size, pinned, heap_type) = (desc.size, desc.pinned_gpu_address, desc.heap_type);
         let heap = self.make(
             Policy::Caught,
             "newHeapWithDescriptor:",
@@ -838,6 +852,7 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
                 };
                 Some(w.new_obj::<kind::Heap>(Model::Heap(HeapModel {
                     size,
+                    heap_type,
                     options: opts,
                     gpu_address: (w.kept_pin(pinned)).unwrap_or_else(|| w.alloc_gpu_va(size)),
                     mem,
@@ -862,7 +877,7 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
         deallocator: Option<NoCopyDeallocator>,
     ) -> RaiseResult<HeapMade<FakePlatform>> {
         let opts = fold_options(&desc.options);
-        let (size, pinned) = (desc.size, desc.pinned_gpu_address);
+        let (size, pinned, heap_type) = (desc.size, desc.pinned_gpu_address, desc.heap_type);
         let heap = self.make(
             Policy::Caught,
             "newHeapWithDescriptor:",
@@ -874,6 +889,7 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
             |w| {
                 Some(w.new_obj::<kind::Heap>(Model::Heap(HeapModel {
                     size,
+                    heap_type,
                     options: opts,
                     gpu_address: (w.kept_pin(pinned)).unwrap_or_else(|| w.alloc_gpu_va(size)),
                     mem: None,
@@ -923,17 +939,21 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
         )
     }
 
-    /// The value's resource index is the ICB's forced index.
+    /// The value's resource index is the ICB's forced index. Nil where the Vulkan platform
+    /// refuses the buffer ([`super::icb::the_platform_refuses`]), unless the script answers a
+    /// value for it.
     fn new_indirect_command_buffer(
         &self,
         desc: &IcbDesc,
         max_count: u64,
         options: u64,
     ) -> RaiseResult<Option<<FakePlatform as Platform>::Icb>> {
-        self.make(
+        let refused = super::icb::the_platform_refuses(desc, max_count);
+        self.make_unless_refused(
             Policy::Caught,
             "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:",
             vec![Arg::val(desc), Arg::U64(max_count), Arg::U64(options)],
+            refused,
             |w| {
                 Some(w.new_obj::<kind::Icb>(Model::Icb(IcbModel {
                     common: common(w, Some((Space::ICB, desc.resource_index))),
@@ -1096,6 +1116,30 @@ fn new_pipeline<C: super::super::objects::Kind>(
     }))
 }
 
+/// Where a dma-buf buffer's bytes come from: where `w` gives dma-buf buffers memory
+/// (`World::give_dma_buf_memory`), on Linux, a memfd's shared mapping of their own whatever the
+/// buffer's storage, which its export ([`Buffer::export_dma_buf`]) hands out again so that a
+/// write through the export lands in the bytes the device's work reads; else, and past the fake's
+/// largest buffer, as any buffer's.
+///
+/// [`Buffer::export_dma_buf`]: crate::core::platform::resource::Buffer::export_dma_buf
+#[cfg(target_os = "linux")]
+fn dma_buf_backing(w: &super::super::objects::World, length: u64) -> Backing {
+    if w.gives_dma_buf_memory()
+        && length <= FAKE_MAX_BYTES
+        && let Some(region) = RawRegion::shared(length)
+    {
+        return Backing::Region(region);
+    }
+    Backing::Fresh
+}
+
+/// Where a dma-buf buffer's bytes come from off Linux: as any buffer's.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn dma_buf_backing(_: &super::super::objects::World, _: u64) -> Backing {
+    Backing::Fresh
+}
+
 /// The fake device's capabilities when no test sets them: an Apple-silicon device that answers
 /// every query and supports every feature core asks about, but the 24-bit depth format and an
 /// 8-sample texture.
@@ -1181,6 +1225,19 @@ pub const FAKE_OWN_MEMORY: u64 = 0xcf5c_2c000;
 /// The fake device's memory heaps, summed ([`GpuDevice::memory_heaps_total`]): 24 GiB less
 /// 1 MiB, off the pool's 2 MiB granule, so the pool's range is seen rounded up.
 pub const FAKE_MEMORY_HEAPS: u64 = (24 << 30) - (1 << 20);
+
+/// The fake's size and alignment of a texture of `t` placed in a heap
+/// (`heapTextureSizeAndAlignWithDescriptor:`): 4 bytes a texel of each sample, slice and plane
+/// of its depth, in blocks of 16 KiB, at a 16 KiB alignment.
+pub(super) fn heap_texture_fit(t: &super::super::objects::TexDesc) -> SizeAndAlign {
+    let bytes = [t.height, t.depth, t.array_length, t.sample_count, 4]
+        .iter()
+        .fold(t.width, |a, b| a.wrapping_mul(*b));
+    SizeAndAlign {
+        size: num::align_up_wrapping(bytes, 0x4000),
+        align: 0x4000,
+    }
+}
 
 /// The fake device's alignment of a linear BGRA8 image's rows ([`GpuDevice::linear_row_alignment`]):
 /// 256 bytes, as the Vulkan platform's runtime answers on Mesa's RADV, apart from Metal's 16.

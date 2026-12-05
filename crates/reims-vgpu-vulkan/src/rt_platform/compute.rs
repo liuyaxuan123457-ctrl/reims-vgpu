@@ -12,10 +12,11 @@
 //!   completes ([`Kept`]), as rt keeps its own: the sampler indices a state numbers
 //!   (`super::pipeline`) go back only once no work recorded with it can read them.
 //! - **Attribute strides** (`setBufferOffset:attributeStride:atIndex:`,
-//!   `setBuffers:offsets:attributeStrides:withRange:`) bind as the calls without them: only a
-//!   `[[stage_in]]` attribute a kernel reads by thread position through a layout of
-//!   `MTLBufferLayoutStrideDynamic` takes a stride from the encoder, and rt refuses such a kernel
-//!   as its state is made (`Gap::StageIn`, kind `DynamicStride`).
+//!   `setBuffers:offsets:attributeStrides:withRange:`, which the guest's
+//!   `setBuffer:offset:attributeStride:atIndex:` and `setBytes:length:attributeStride:atIndex:`
+//!   arrive as) are rt's calls with the stride: a `[[stage_in]]` attribute a kernel reads by thread
+//!   position through a layout of `MTLBufferLayoutStrideDynamic` is fetched at the stride its
+//!   buffer's last bind gave. A bind without one binds rt's stride of 0.
 //! - **The stage-in region**: `setStageInRegion:` is rt's, the region the encoder's later
 //!   dispatches fetch a kernel's `[[stage_in]]` attributes by.
 //!   `setStageInRegionWithIndirectBuffer:indirectBufferOffset:` is rt's call too, which refuses it
@@ -82,14 +83,14 @@ use crate::core::platform::blit::ResourceRef;
 use crate::core::platform::compute::{ComputeCmd, ComputeEncoder};
 use crate::core::platform::stage::{Refused, StageFills, held};
 use crate::core::platform::types::{MtlSize, NsRange};
-use crate::core::platform::{Handle, ObjId, Platform};
+use crate::core::platform::{Encoded, Handle, ObjId, Platform};
 use crate::core::raise::{OnFault, RaiseResult};
 use crate::core::sync::Mutex;
 
 use super::blit::{NIL, Stop, report};
 use super::command::{Kept, OpenMark};
 use super::copied::Used;
-use super::diag::Use;
+use super::diag::{FunctionName, Use};
 use super::fault::{EncoderKind, EncoderNames, Naming};
 use super::stage::{StageKey, skipped, unfilled_at_dispatch};
 use super::unbuilt::{Unbuilt, naming_functions, refuse};
@@ -145,9 +146,9 @@ struct Open {
     /// The pipeline state set last, which the command buffer keeps: none before one is set, or
     /// once nil is.
     pipeline: Option<ObjId>,
-    /// The kernel of the pipeline state set last, which the first line of each kind of rt's
-    /// refusals of a dispatch names (`super::unbuilt::naming_functions`).
-    kernel: Option<metal2vulkan::library::Function>,
+    /// The name of the kernel of the pipeline state set last, which the first line of each kind
+    /// of rt's refusals of a dispatch names (`super::unbuilt::naming_functions`).
+    kernel: Option<FunctionName>,
     /// What its commands name, for a lost device's lines (`super::fault`'s docs, "The command
     /// buffers in flight"), which join its command buffer's as it ends or goes.
     naming: Naming,
@@ -261,9 +262,15 @@ impl RtComputeEncoder {
             }
             ComputeCmd::MemoryBarrierWithResources { .. }
             | ComputeCmd::MemoryBarrierWithScope { .. } => e.memory_barrier(),
-            ComputeCmd::SetBufferOffset { offset, index }
-            | ComputeCmd::SetBufferOffsetAttributeStride { offset, index, .. } => {
+            ComputeCmd::SetBufferOffset { offset, index } => {
                 e.set_buffer_offset(offset, small(index)?)?;
+            }
+            ComputeCmd::SetBufferOffsetAttributeStride {
+                offset,
+                stride,
+                index,
+            } => {
+                e.set_buffer_offset_with_attribute_stride(offset, stride, small(index)?)?;
             }
             ComputeCmd::SetBuffersAttributeStrides {
                 buffers,
@@ -272,8 +279,10 @@ impl RtComputeEncoder {
                 range,
             } => {
                 let at = slots(range, &[buffers.len(), offsets.len(), strides.len()])?;
-                for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
-                    e.set_buffer(buffer.map(|b| b.rt()), offset, index)?;
+                let binds = buffers.iter().zip(offsets).zip(strides).zip(at);
+                for (((buffer, &offset), &stride), index) in binds {
+                    let buffer = buffer.map(|b| b.rt());
+                    e.set_buffer_with_attribute_stride(buffer, offset, stride, index)?;
                 }
             }
             ComputeCmd::SetBuffers {
@@ -553,35 +562,65 @@ pub(super) fn note_declared(
     }
 }
 
+impl RtObj<RtComputeEncoder> {
+    /// `cmd` on rt's encoder (the module's docs); `endEncoding` ends rt's encoder. Whether rt
+    /// recorded it: refused where it stopped, at Metal's refusal, an unbuilt piece or rt's own,
+    /// each counted ([`report`]).
+    fn send(&self, cmd: ComputeCmd<'_, RtPlatform>) -> Encoded {
+        let sel = cmd.selector();
+        let ending = matches!(cmd, ComputeCmd::EndEncoding);
+        let dispatch = dispatches(&cmd);
+        note_copies(self.kept.copies(), &cmd);
+        let mut open = self.open.lock();
+        if let Some(names) = open.naming.names() {
+            note_names(names, &cmd);
+        }
+        let stopped = self.command(&mut open, cmd).err();
+        let functions = match (&stopped, &open.kernel) {
+            (Some(Stop::Rt(_) | Stop::Unbuilt(_)), Some(kernel)) if dispatch => {
+                vec![("kernel", kernel.clone())]
+            }
+            _ => Vec::new(),
+        };
+        if ending && let Some(e) = open.rt.take() {
+            e.end_encoding();
+            self.mark.end();
+            open.naming.end();
+        }
+        drop(open);
+        let encoded = match stopped {
+            None => Encoded::RECORDED,
+            Some(_) => Encoded::REFUSED,
+        };
+        naming_functions(functions, || report(sel, stopped));
+        encoded
+    }
+}
+
 impl ComputeEncoder<RtPlatform> for RtObj<RtComputeEncoder> {
-    /// rt's command (the module's docs); `endEncoding` ends rt's encoder.
-    fn encode(&self, on: OnFault, cmd: ComputeCmd<'_, RtPlatform>) -> RaiseResult<()> {
+    /// rt's command ([`Self::send`]), answering whether rt recorded it: refused where it stopped,
+    /// at Metal's refusal, an unbuilt piece or rt's own, each counted ([`report`]).
+    fn encode(&self, on: OnFault, cmd: ComputeCmd<'_, RtPlatform>) -> RaiseResult<Encoded> {
         let recorded_call = crate::recorder::rec_call!(@cmd self, cmd);
-        let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
+        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Encoded> {
             let _ = on;
-            let sel = cmd.selector();
-            let ending = matches!(cmd, ComputeCmd::EndEncoding);
-            let dispatch = dispatches(&cmd);
-            note_copies(self.kept.copies(), &cmd);
-            let mut open = self.open.lock();
-            if let Some(names) = open.naming.names() {
-                note_names(names, &cmd);
-            }
-            let stopped = self.command(&mut open, cmd).err();
-            let functions = match (&stopped, &open.kernel) {
-                (Some(Stop::Rt(_) | Stop::Unbuilt(_)), Some(kernel)) if dispatch => {
-                    vec![("kernel", kernel.clone())]
-                }
-                _ => Vec::new(),
-            };
-            if ending && let Some(e) = open.rt.take() {
-                e.end_encoding();
-                self.mark.end();
-                open.naming.end();
-            }
-            drop(open);
-            naming_functions(functions, || report(sel, stopped));
-            Ok(())
+            Ok(self.send(cmd))
+        });
+        crate::recorder::rec_done!(recorded_call, recorded_answer);
+        recorded_answer
+    }
+
+    /// rt's `updateFence:` ([`Self::send`]), answering whether rt recorded it.
+    fn update_fence(
+        &self,
+        on: OnFault,
+        fence: &<RtPlatform as Platform>::Fence,
+    ) -> RaiseResult<Encoded> {
+        let cmd = ComputeCmd::UpdateFence { fence };
+        let recorded_call = crate::recorder::rec_call!(@cmd self, cmd);
+        let recorded_answer = crate::recorder::run(|| -> RaiseResult<Encoded> {
+            let _ = on;
+            Ok(self.send(cmd))
         });
         crate::recorder::rec_done!(recorded_call, recorded_answer);
         recorded_answer
@@ -694,9 +733,12 @@ mod tests {
         };
         let encoder = encoder.expect("never a raise").expect("a compute encoder");
         for cmd in cmds {
-            assert_eq!(encoder.encode(on, cmd), Ok(()));
+            assert_eq!(encoder.encode(on, cmd).map(Encoded::go_on), Ok(()));
         }
-        assert_eq!(encoder.encode(on, ComputeCmd::EndEncoding), Ok(()));
+        assert_eq!(
+            encoder.encode(on, ComputeCmd::EndEncoding),
+            Ok(Encoded::RECORDED)
+        );
         assert_eq!(made.commit(on), Ok(()));
         assert_eq!(made.wait_until_completed(on), Ok(()));
         made.status()
@@ -724,7 +766,8 @@ mod tests {
     /// hazards need and concurrent ones at their barriers, over buffers, threadgroup memory,
     /// textures and sampler states; their command buffers keep the pipeline states they set
     /// until they complete. What rt has no form of is counted as its piece, what rt refuses as
-    /// its gap by its kind, what Metal's validation stops as Metal's refusal, and the command
+    /// its gap by its kind, what Metal's validation stops as Metal's refusal, each such command
+    /// answering that it was refused and every other that it was recorded, and the command
     /// buffer still completes.
     #[test]
     fn compute_encoders_on_vulkan() {
@@ -889,8 +932,11 @@ mod tests {
         let set = ComputeCmd::SetComputePipelineState {
             state: Some(&numbered),
         };
-        assert_eq!(encoder.encode(on, set), Ok(()));
-        assert_eq!(encoder.encode(on, ComputeCmd::EndEncoding), Ok(()));
+        assert_eq!(encoder.encode(on, set), Ok(Encoded::RECORDED));
+        assert_eq!(
+            encoder.encode(on, ComputeCmd::EndEncoding),
+            Ok(Encoded::RECORDED)
+        );
         drop(numbered);
         assert_eq!(device.numbering().held(), held + 1);
         assert_eq!(made.commit(on), Ok(()));
@@ -977,18 +1023,31 @@ mod tests {
                 },
             },
         ];
-        for cmd in cmds {
-            assert_eq!(encoder.encode(on, cmd), Ok(()));
-        }
+        let answers: Vec<Encoded> = (cmds.into_iter())
+            .map(|cmd| encoder.encode(on, cmd).expect("never a raise"))
+            .collect();
+        // Each command answers whether rt recorded it: refused where it stopped, each stop
+        // counted below (the indirect dispatchThreads, the indirect stage-in region, the two
+        // predication starts, six of Metal's refusals and rt's own), recorded otherwise.
+        let refused = answers.iter().filter(|a| !a.recorded()).count();
+        assert_eq!(refused, 1 + 1 + 2 + 6 + 1, "{answers:?}");
+        assert_eq!(
+            (answers[0], answers[5], answers[answers.len() - 1]),
+            (Encoded::REFUSED, Encoded::RECORDED, Encoded::RECORDED),
+            "the indirect dispatchThreads, a pipeline state, the stage-in region"
+        );
         assert_eq!(encoder.encode_end_if(), Ok(false));
         assert_eq!(encoder.encode_end_while(), Ok(false));
         assert_eq!(encoder.encode_end_do_while(None, 0, 0, 0), Ok(false));
-        assert_eq!(encoder.encode(on, ComputeCmd::EndEncoding), Ok(()));
+        assert_eq!(
+            encoder.encode(on, ComputeCmd::EndEncoding),
+            Ok(Encoded::RECORDED)
+        );
         let after = ComputeCmd::SetBufferOffset {
             offset: 0,
             index: 0,
         };
-        assert_eq!(encoder.encode(on, after), Ok(()));
+        assert_eq!(encoder.encode(on, after), Ok(Encoded::REFUSED));
         assert_eq!(made.commit(on), Ok(()));
         assert_eq!(made.wait_until_completed(on), Ok(()));
         assert_eq!(made.status(), done);
@@ -1189,11 +1248,11 @@ mod tests {
     /// A kernel's `[[stage_in]]` attribute of a fixed layout stride that steps by the thread's
     /// position in X is fetched by the encoder's stage-in region (`setStageInRegion:`): thread `x`
     /// reads element `origin + x / rate` (`stage_in_k` writes it plus `0x100`), at a step rate of
-    /// 1 and of 2, every thread inside the region. A stage-in region read from a buffer is rt's
-    /// gap, counted by its kind, and the dispatch after it fetches by the region set before it.
-    /// The forms rt does not build are refused as the state is made, nil and an `NSError`, each
-    /// counted by its kind: a layout of `MTLBufferLayoutStrideDynamic` (`StageIn-DynamicStride`)
-    /// and an indexed step at a rate of 2 (`StageIn-IndexedStepRate`).
+    /// 1 and of 2, and through an indexed step element `origin + index[x / rate]`, at a step rate
+    /// of 3, every thread inside the region. A stage-in region read from a buffer is rt's gap,
+    /// counted by its kind, and the dispatch after it fetches by the region set before it. A
+    /// layout of `MTLBufferLayoutStrideDynamic` is fetched at the stride its buffer's bind gives
+    /// (`setBuffers:offsets:attributeStrides:withRange:`, `setBufferOffset:attributeStride:atIndex:`).
     #[test]
     fn a_kernel_s_stage_in_is_fetched_by_the_stage_in_region_on_vulkan() {
         use crate::core::platform::values::{
@@ -1250,33 +1309,49 @@ mod tests {
             let made = made.expect("rt makes a stage input of a fixed stride");
             made.expect("a compute state")
         };
-        // Element `e` of buffer 1 holds `0x10 + e`.
-        let elements: Vec<u32> = (0..16).map(|e| 0x10 + e).collect();
+        // Element `e` of buffer 1 holds `0x10 + e`, and of buffer 2, the index buffer of an
+        // indexed step (`index_buffer_index` 2, `UInt32`), `20 + 2e`.
+        let elements: Vec<u32> = (0..32).map(|e| 0x10 + e).collect();
         let input = holding(&elements);
+        let indices: Vec<u32> = (0..8).map(|e| 20 + 2 * e).collect();
+        let index = holding(&indices);
         let region = |x: u64, width: u64| MtlRegion {
             origin: MtlOrigin { x, y: 0, z: 0 },
             size: MtlSize::new(width, 1, 1),
         };
-        // `MTLStepFunctionThreadPositionInGridX`.
-        let by_x = 5;
+        // `MTLStepFunctionThreadPositionInGridX` and `MTLStepFunctionThreadPositionInGridXIndexed`.
+        let (by_x, by_x_indexed) = (5, 7);
 
-        // Each thread's element is the region's origin plus its position over the step rate, as an
-        // M3 Max answers (measured: metal2vulkan's recording of its case `stage-in-region-clamps`,
-        // rows `x_o2_r4_g8` and `x_rate2_o1_r2_g8`). Every thread here is inside the region: Metal
-        // leaves a thread past it undefined. By row: the step rate, the region's origin and size,
-        // and what each thread writes.
-        let rows: [(u64, u64, u64, &[u32]); 2] = [
-            (1, 2, 4, &[0x112, 0x113, 0x114, 0x115]),
+        // Each thread's element is the region's origin plus its position over the step rate, and
+        // through an indexed step the region's origin plus the index at its position over the step
+        // rate, as an M3 Max answers (measured: metal2vulkan's recording of its case
+        // `stage-in-region-clamps`, rows `x_o2_r4_g8`, `x_rate2_o1_r2_g8` and
+        // `xi_rate3_o2_r4_g12`, whose buffers these are). Every thread here is inside the region:
+        // Metal leaves a thread past it undefined. By row: the step function and rate, the
+        // region's origin and size, and what each thread writes.
+        let rows: [(u64, u64, u64, u64, &[u32]); 3] = [
+            (by_x, 1, 2, 4, &[0x112, 0x113, 0x114, 0x115]),
             (
+                by_x,
                 2,
                 1,
                 8,
                 &[0x111, 0x111, 0x112, 0x112, 0x113, 0x113, 0x114, 0x114],
             ),
+            (
+                by_x_indexed,
+                3,
+                2,
+                4,
+                &[
+                    0x126, 0x126, 0x126, 0x128, 0x128, 0x128, 0x12a, 0x12a, 0x12a, 0x12c, 0x12c,
+                    0x12c,
+                ],
+            ),
         ];
-        for (rate, origin, width, expected) in rows {
-            let state = made(layout(4, by_x, rate));
-            let out = holding(&[0; 8]);
+        for (step, rate, origin, width, expected) in rows {
+            let state = made(layout(4, step, rate));
+            let out = holding(&vec![0; expected.len()]);
             let status = run(
                 &queue,
                 None,
@@ -1284,16 +1359,16 @@ mod tests {
                     ComputeCmd::SetComputePipelineState {
                         state: Some(&state),
                     },
-                    bind(&[Some(&out), Some(&input)]),
+                    bind(&[Some(&out), Some(&input), Some(&index)]),
                     ComputeCmd::SetStageInRegion {
                         region: region(origin, width),
                     },
                     threads(expected.len().to_u64()),
                 ],
             );
-            assert_eq!(status, done, "rate {rate}");
+            assert_eq!(status, done, "step {step}, rate {rate}");
             let written = words(&out, expected.len());
-            assert_eq!(written, expected, "rate {rate}, origin {origin}");
+            assert_eq!(written, expected, "step {step}, rate {rate}");
         }
 
         // A region read from a buffer (origin 0, size 4) is refused, counted, and the region set
@@ -1323,21 +1398,41 @@ mod tests {
         assert_eq!(gaps_named("StageIn-IndirectRegion"), refused + 1);
         assert_eq!(words(&out, 4), [0x112, 0x113, 0x114, 0x115]);
 
-        // The forms rt does not build, each refused as the state is made, counted by its kind: a
-        // layout of `MTLBufferLayoutStrideDynamic` stepped by X, and one stepped by
-        // `MTLStepFunctionThreadPositionInGridXIndexed` (7) at a rate of 2.
-        let gap = RtRefusal::Gap.code();
-        for (refused, kind) in [
-            (layout(u64::MAX, by_x, 1), "StageIn-DynamicStride"),
-            (layout(4, 7, 2), "StageIn-IndexedStepRate"),
-        ] {
-            let (gaps, named) = (counted(gap), gaps_named(kind));
-            let refusal = make(refused).err();
-            let refusal = refusal.unwrap_or_else(|| panic!("{kind}: refused"));
-            assert!(refusal.description.contains(gap), "{kind}: {refusal:?}");
-            assert_eq!(counted(gap), gaps + 1, "{kind}");
-            assert_eq!(gaps_named(kind), named + 1, "{kind}");
-        }
+        // A layout of `MTLBufferLayoutStrideDynamic` stepped by X, its stride the bind's: thread
+        // `x` reads the word at byte `offset + stride * (origin + x)` of buffer 1, as Metal's docs
+        // for the dynamic stride give. Bound at stride 8 from offset 0, then moved to offset 4 at
+        // stride 12, each after a plain bind and over a region of origin 1.
+        let state = made(layout(u64::MAX, by_x, 1));
+        let out = holding(&[0; 4]);
+        let bound = [Some(&out), Some(&input)];
+        let fetched = |stride_bind: ComputeCmd<'_, RtPlatform>| {
+            let cmds = vec![
+                ComputeCmd::SetComputePipelineState {
+                    state: Some(&state),
+                },
+                bind(&bound),
+                stride_bind,
+                ComputeCmd::SetStageInRegion {
+                    region: region(1, 4),
+                },
+                threads(4),
+            ];
+            assert_eq!(run(&queue, None, cmds), done);
+            words(&out, 4)
+        };
+        let with_strides = ComputeCmd::SetBuffersAttributeStrides {
+            buffers: &bound,
+            offsets: &[0, 0],
+            strides: &[0, 8],
+            range: NsRange::new(0, 2),
+        };
+        assert_eq!(fetched(with_strides), [0x112, 0x114, 0x116, 0x118]);
+        let moved = ComputeCmd::SetBufferOffsetAttributeStride {
+            offset: 4,
+            stride: 12,
+            index: 1,
+        };
+        assert_eq!(fetched(moved), [0x114, 0x117, 0x11a, 0x11d]);
     }
 
     /// A declaration of no usage (`useResources:count:usage:` of 0) declares nothing and is no

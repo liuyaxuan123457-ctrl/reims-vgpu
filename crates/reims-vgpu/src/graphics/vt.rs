@@ -1,14 +1,22 @@
 //! VideoToolbox's paravirtual decoders on the host's hardware video ([`VtBackend`]): the backend
 //! of the decoder sessions of [`Host`](reims_vgpu_video::paravirt::Host), which an arm64 guest's
-//! VideoToolbox runs over the device's `VT_MESSAGE`s. Each session's decoder is one of the video
-//! arm's [`GuestDecoder`]s, and each of its pictures lands in the IOSurface the guest's kext lent
-//! for it ([`GuestSurface`]), through a view of the surface's guest RAM pages
+//! VideoToolbox runs over the device's `VT_MESSAGE`s; the host lists an x86-64 guest no decoder
+//! (`vt_lists` in `graphics.rs`). Each
+//! session's decoder is one of the video arm's [`GuestDecoder`]s, and each of its pictures lands
+//! in the IOSurface the guest's kext lent for it ([`GuestSurface`]), through a view of the
+//! surface's guest RAM pages
 //! ([`LentViews::view`]), laid out as the kext read the surface ([`layout_of`]). The arm's decoder
 //! answers once the picture is there; the session then emits the frame, and lets go of the
-//! surface with a `rels`. A decoder whose 4:4:4 pictures the device's GPU writes
-//! ([`GuestDecoder::lands_4_4_4_by_gpu`]) is handed, for a 4:4:4 surface, a Shared buffer of the
-//! device's over the surface's pages ([`LentViews::buffer_over`]), which the GPU writes them in
-//! place through.
+//! surface with a `rels`. A decode that fails while the hardware's work, which may still write the
+//! surface, ran past its deadline is answered once the device is done with that work, up to
+//! [`STALL_HOLD`], and the process dies past it ([`answered_once_written`]): the surface goes back
+//! to the guest only once nothing of the host's can write it. A decoder whose 4:4:4 pictures the
+//! device's GPU writes ([`GuestDecoder::lands_4_4_4_by_gpu`]) is handed, for a 4:4:4 surface, a
+//! Shared buffer of the device's over the surface's pages ([`LentViews::buffer_over`]), which the
+//! GPU writes them in place through. Every other decoder may ask for that buffer at a picture
+//! ([`GuestOutput::buffer_on_ask`]): VA-API's, whose GPU copies a picture into the surface only
+//! once the driver declined to write it there in place; it is made at the surface's first such
+//! picture and kept with its view, and no surface whose pictures land otherwise has one.
 //!
 //! Its paravirtual encoders are the arm's too ([`VtEncoderBackend`]): each session's encoder is
 //! one of the arm's [`GuestEncoder`]s, which reads each source frame from the IOSurface the guest
@@ -21,9 +29,18 @@
 //! runs, as VideoToolbox's pool lends the same few surfaces again and again: a view maps the
 //! guest's RAM, so a kept one never goes stale, and what the arm made of its memory (the driver's
 //! import of it) is kept with it, as is a buffer over it.
+//!
+//! Measured on 12-02 (an arm64 macOS 27 guest on an M3 Max, job m3-max-80347): a movie player's
+//! decoder session of a 1080p H.264 or HEVC movie (libx264's and libx265's default presets) was
+//! lent 11 to 14 surfaces in rotation, each lent again after up to 11 others, and never on other
+//! pages. A decoder that kept 8 views made a new view, and the arm a new import of it, for 79 to
+//! 95% of those sessions' pictures; one that keeps each of its pool's views makes one a surface.
+//! A decoder session of the guest's own decode check was lent one surface.
 
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use reims_vgpu_graphics::wire::{
     RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_CODEC_VP9, RGFX_VIDEO_DECODE,
@@ -31,12 +48,14 @@ use reims_vgpu_graphics::wire::{
 };
 use reims_vgpu_video::codec::encode::{Coded, FailedSample};
 use reims_vgpu_video::core::backend::{BackendError as VideoError, Chroma, PixelFormat};
+use reims_vgpu_video::core::device_wait::KeptMark;
 use reims_vgpu_video::core::fourcc::FourCc;
+use reims_vgpu_video::core::runtime::Runtime;
 use reims_vgpu_video::core::surfaces::{PlaneLayout, SurfaceLayout};
 use reims_vgpu_video::paravirt::status::{self, OsStatus};
 use reims_vgpu_video::paravirt::{
     Backend, BackendDecoder, BackendEncoder, Codec, Decoded, DecoderConfig, EncoderBackend,
-    EncoderConfig, LentSurface, SourceFrame, Stream, TileLimits, TileRegion,
+    EncoderConfig, LentSurface, OutputAlignment, SourceFrame, Stream, TileLimits, TileRegion,
 };
 use reims_vgpu_vulkan::core::num::ToUsize as _;
 use reims_vgpu_vulkan::core::platform::{Handle as _, Platform};
@@ -45,29 +64,77 @@ use super::GuestSurface;
 use super::decode::{
     GraphicsVideo, GuestDecoder, GuestEncoder, GuestOutput, GuestSource, LentView, LentViews,
 };
+use super::video_host::{STALL_HOLD, hold_while_kept, kept_since};
 
-/// The views a decoder keeps, of the surfaces it landed in last.
-const VIEWS_KEPT: usize = 8;
+/// Counted at each VideoToolbox picture whose decode failed while the hardware's work into the
+/// guest's surface ran past its deadline, its answer held until the device is done with the work
+/// ([`answered_once_written`]).
+pub(super) const VT_DECODE_STALL_HELD: &str = "vt-decode-stall-held";
+
+/// Counted at each VideoToolbox decode that failed, the guest answered its status: its line is
+/// logged once a boot for each kind of reason ([`decode_failed`]; docs/conventions.md, "Each
+/// degradation is logged once per boot, then counted").
+pub(super) const VT_DECODE_FAILED: &str = "vt-decode-failed";
+
+/// Counted at each VideoToolbox encode that failed, as [`VT_DECODE_FAILED`] is
+/// ([`encode_failed`]).
+pub(super) const VT_ENCODE_FAILED: &str = "vt-encode-failed";
+
+/// Counted at each VideoToolbox encoder session the arm made no encoder for, the guest's session
+/// refused at its start: its line is logged once a boot for each kind of reason
+/// (`VtEncoderBackend`'s `open`; docs/conventions.md).
+pub(super) const VT_ENCODER_OPEN_FAILED: &str = "vt-encoder-open-failed";
+
+/// The counts' code of a VideoToolbox picture the device's GPU copied into the surface the guest
+/// lent: on a Mac host from VideoToolbox's IOSurface (`videotoolbox`'s module doc), on VA-API from
+/// a scratch the driver's video processing wrote, where the driver declined to write the surface
+/// in place (`vaapi`'s `VaGuestDecoder`). Counted per picture: one GPU pass a picture that a Mac,
+/// whose decoder writes the guest's surface, does not make.
+pub(crate) const GPU_COPIED: &str = "video-vt-pictures-gpu-copied";
+
+/// The counts' code of the KiB of the planes' rows the GPU copied into a surface the guest lent
+/// ([`GPU_COPIED`]), counted per picture. No Windows arm copies so.
+#[cfg(unix)]
+pub(crate) const GPU_COPIED_KIB: &str = "video-vt-gpu-copied-kib";
+
+/// The counts' code of a VideoToolbox picture the CPU copied into the surface the guest lent, the
+/// arm's GPU copy not taken (`videotoolbox`'s module doc; on VA-API, `vaapi`'s
+/// `VaGuestDecoder`): the fallback, a degradation, counted per picture, its reason logged once a
+/// decoder.
+pub(crate) const CPU_COPIED: &str = "video-vt-pictures-cpu-copied";
+
+/// The landing [`answered_once_written`] holds, as its death names it.
+const IN_SURFACE: &str = "a VideoToolbox picture's landing in the surface the guest lent";
+
+/// The views a decoder or encoder keeps, of the surfaces it used last: past the measured pools
+/// of 11 to 14 surfaces (the module doc), with room for a pool of a stream that keeps more
+/// reference pictures. A kept view holds a mapping of guest RAM and the arm's import of it, and
+/// no copy of its bytes.
+const VIEWS_KEPT: usize = 32;
 
 /// The host's hardware video as VideoToolbox's decoder sessions take it.
 pub(super) struct VtBackend<P: Platform> {
     video: Arc<dyn GraphicsVideo<P>>,
     views: LentViews<P>,
     device: P::Device,
+    clock: Arc<dyn Runtime>,
 }
 
 impl<P: Platform> VtBackend<P> {
     /// The backend of `video`'s guest decoders, landing in views `views` makes, and in buffers
-    /// of `device`'s over them where a decoder's GPU writes them.
+    /// of `device`'s over them where a decoder's GPU writes them, a stalled decode's answer held
+    /// on `clock` ([`answered_once_written`]).
     pub(super) fn new(
         video: Arc<dyn GraphicsVideo<P>>,
         views: LentViews<P>,
         device: P::Device,
+        clock: Arc<dyn Runtime>,
     ) -> Self {
         Self {
             video,
             views,
             device,
+            clock,
         }
     }
 }
@@ -87,6 +154,17 @@ impl<P: Platform> Backend for VtBackend<P> {
     /// The arm's answer ([`GraphicsVideo::guest_declines`]).
     fn declines(&self, stream: &Stream) -> Option<String> {
         self.video.guest_declines(codec_of(stream.codec), stream)
+    }
+
+    /// The arm's answer ([`GraphicsVideo::guest_output_alignment`]).
+    fn output_alignment(&self, width: u32, height: u32, sample_bytes: u32) -> OutputAlignment {
+        self.video
+            .guest_output_alignment(width, height, sample_bytes)
+    }
+
+    /// The arm's answer ([`GraphicsVideo::guest_tile_alignment`]).
+    fn tile_alignment(&self) -> OutputAlignment {
+        self.video.guest_tile_alignment()
     }
 
     fn open(&self, config: &DecoderConfig) -> Result<Box<dyn BackendDecoder>, OsStatus> {
@@ -110,6 +188,7 @@ impl<P: Platform> Backend for VtBackend<P> {
             decoder,
             views: self.views.clone(),
             device: self.device.clone_ref(),
+            clock: Arc::clone(&self.clock),
             kept: VecDeque::new(),
             said: Vec::new(),
             tiles,
@@ -123,32 +202,43 @@ struct VtDecoder<P: Platform> {
     decoder: Box<dyn GuestDecoder<P>>,
     views: LentViews<P>,
     device: P::Device,
-    kept: Kept<Option<Result<P::Buffer, String>>>,
-    /// The reasons a decode failed, or a view has no buffer, each logged once.
+    /// The clock a stalled decode's answer is held on ([`answered_once_written`]).
+    clock: Arc<dyn Runtime>,
+    kept: Kept<OnceCell<Result<P::Buffer, String>>>,
+    /// The reasons a view has no buffer, each logged once.
     said: Vec<String>,
     /// The tiles it decodes into regions of an output, where the arm lands parts of pictures.
     tiles: Option<TileLimits>,
 }
 
-/// The views a decoder or encoder keeps, by their runs and bytes, the newest last, each with
-/// what it made of the view (`T`: an encoder's buffer over it).
-type Kept<T> = VecDeque<(Vec<(u64, u64)>, u64, LentView, T)>;
+/// The views (`V`) a decoder or encoder keeps, by their runs and bytes, the newest last, each
+/// with what it made of the view (`T`: an encoder's buffer over it).
+type Kept<T, V = LentView> = VecDeque<(Vec<(u64, u64)>, u64, V, T)>;
 
 /// The view of the surface of `length` bytes in `runs`, and what was made of it: one of `kept`,
-/// or one `views` makes now, kept with `T`'s default.
+/// or one `views` makes now, kept with `T`'s default ([`kept_or_made`]).
 fn view_of<'a, P: Platform, T: Default>(
     kept: &'a mut Kept<T>,
     views: &LentViews<P>,
     runs: &[(u64, u64)],
     length: u64,
 ) -> Result<(&'a LentView, &'a mut T), String> {
+    kept_or_made(kept, runs, length, || views.view(runs, length))
+}
+
+/// The view of the surface of `length` bytes in `runs`, and what was made of it: one of `kept`,
+/// or one `make` makes now, kept with `T`'s default. It is kept as the newest, and the oldest
+/// goes where [`VIEWS_KEPT`] are kept.
+fn kept_or_made<'a, V, T: Default>(
+    kept: &'a mut Kept<T, V>,
+    runs: &[(u64, u64)],
+    length: u64,
+    make: impl FnOnce() -> Result<V, String>,
+) -> Result<(&'a V, &'a mut T), String> {
     let at = (kept.iter()).position(|(r, n, _, _)| r.as_slice() == runs && *n == length);
     let view = match at.and_then(|at| kept.remove(at)) {
         Some(found) => found,
-        None => {
-            let view = views.view(runs, length)?;
-            (runs.to_vec(), length, view, T::default())
-        }
+        None => (runs.to_vec(), length, make()?, T::default()),
     };
     if kept.len() == VIEWS_KEPT {
         kept.pop_front();
@@ -158,18 +248,17 @@ fn view_of<'a, P: Platform, T: Default>(
     Ok((view, made))
 }
 
-impl<P: Platform> VtDecoder<P> {
-    /// Logs `why` a decode failed with `status`, once a decoder for each reason.
-    fn failed(&mut self, status: OsStatus, why: String) -> OsStatus {
-        if !self.said.contains(&why) {
-            log::warn!(
-                target: "reims_vgpu::graphics::vt",
-                "hardware video: a VideoToolbox decode failed ({status}): {why}"
-            );
-            self.said.push(why);
-        }
-        status
-    }
+/// `status`, of a decode that failed for `why`: counted ([`VT_DECODE_FAILED`]), and logged
+/// once a boot for each kind of reason, the logger's kind being the reason's class
+/// (docs/conventions.md).
+fn decode_failed(status: OsStatus, why: &str) -> OsStatus {
+    reims_vgpu_vulkan::answer::count_kind(VT_DECODE_FAILED);
+    log::warn!(
+        target: "reims_vgpu::graphics::vt", kind:% = why;
+        "hardware video: a VideoToolbox decode failed ({status}): {why} ({VT_DECODE_FAILED}; \
+         the rest are counted)"
+    );
+    status
 }
 
 impl<P: Platform> BackendDecoder for VtDecoder<P> {
@@ -210,19 +299,22 @@ impl<P: Platform> VtDecoder<P> {
         output: &dyn LentSurface,
         region: Option<TileRegion>,
     ) -> Result<Decoded, OsStatus> {
-        let Some(GuestSurface(surface)) = output.as_any().downcast_ref::<GuestSurface>() else {
-            return Err(self.failed(status::PARAMETER, "an output no guest lent".to_owned()));
+        let Some(GuestSurface(surface, _)) = output.as_any().downcast_ref::<GuestSurface>() else {
+            return Err(decode_failed(status::PARAMETER, "an output no guest lent"));
         };
         let layout = match layout_of(&surface.surface) {
             Ok(layout) => layout,
             Err(why) => {
-                return Err(self.failed(status::VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT, why));
+                return Err(decode_failed(
+                    status::VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT,
+                    &why,
+                ));
             }
         };
         let layout = match region.map(|region| region_layout(&layout, region)) {
             None => layout,
             Some(Ok(layout)) => layout,
-            Some(Err(why)) => return Err(self.failed(status::PARAMETER, why)),
+            Some(Err(why)) => return Err(decode_failed(status::PARAMETER, &why)),
         };
         let (view, buffer) = match view_of(
             &mut self.kept,
@@ -231,35 +323,43 @@ impl<P: Platform> VtDecoder<P> {
             surface.surface.length,
         ) {
             Ok(view) => view,
-            Err(why) => return Err(self.failed(status::VIDEO_DECODER_MALFUNCTION, why)),
+            Err(why) => return Err(decode_failed(status::VIDEO_DECODER_MALFUNCTION, &why)),
         };
-        // A buffer over an 8-bit 4:4:4 surface's pages, for a decoder whose GPU writes them.
+        // A buffer over the surface's pages, for a decoder whose GPU writes every picture, or
+        // over an 8-bit 4:4:4 surface's, for one whose GPU writes those; for any other, made at
+        // its ask, once a picture of the surface needs it.
         let four_four_four = PixelFormat::from_fourcc(layout.pixel_format)
             .is_some_and(|format| format.is_4_4_4() && format.bit_depth() == 8);
-        let buffer = match four_four_four && self.decoder.lands_4_4_4_by_gpu() {
+        let by_gpu =
+            self.decoder.lands_by_gpu() || (four_four_four && self.decoder.lands_4_4_4_by_gpu());
+        let (views, device): (&LentViews<P>, &P::Device) = (&self.views, &self.device);
+        let buffer: &OnceCell<Result<P::Buffer, String>> = buffer;
+        let made = || buffer.get_or_init(|| views.buffer_over(device, view));
+        let on_ask = || made().as_ref().map_err(Clone::clone);
+        let buffer = match by_gpu {
             false => None,
-            true => {
-                match buffer.get_or_insert_with(|| self.views.buffer_over(&self.device, view)) {
-                    Ok(buffer) => Some(&*buffer),
-                    Err(why) => {
-                        if !self.said.contains(why) {
-                            log::info!(
-                                target: "reims_vgpu::graphics::vt",
-                                "hardware video: a VideoToolbox picture lands with no buffer over its \
-                                 surface: {why}"
-                            );
-                            self.said.push(why.clone());
-                        }
-                        None
+            true => match made() {
+                Ok(buffer) => Some(buffer),
+                Err(why) => {
+                    if !self.said.contains(why) {
+                        log::info!(
+                            target: "reims_vgpu::graphics::vt",
+                            "hardware video: a VideoToolbox picture lands with no buffer over its \
+                             surface: {why}"
+                        );
+                        self.said.push(why.clone());
                     }
+                    None
                 }
-            }
+            },
         };
         let output = GuestOutput {
             layout,
             memory: &**view.memory(),
             buffer,
+            buffer_on_ask: Some(&on_ask),
         };
+        let since = KeptMark::here();
         let decoded = match region {
             None => self.decoder.decode(parameter_sets, access_unit, &output),
             Some(r) => self.decoder.decode_region(
@@ -269,15 +369,19 @@ impl<P: Platform> VtDecoder<P> {
                 [r.source_x, r.source_y, r.width, r.height],
             ),
         };
+        let decoded = answered_once_written(&*self.clock, since, STALL_HOLD, decoded);
         match decoded {
             Ok(true) => Ok(Decoded::Landed),
             Ok(false) | Err(VideoError::SkippedLeadingPicture(_)) => Ok(Decoded::Skipped),
-            Err(VideoError::BadData(why)) => Err(self.failed(status::VIDEO_DECODER_BAD_DATA, why)),
-            Err(VideoError::Unsupported(why)) => {
-                Err(self.failed(status::VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT, why))
+            Err(VideoError::BadData(why)) => {
+                Err(decode_failed(status::VIDEO_DECODER_BAD_DATA, &why))
             }
+            Err(VideoError::Unsupported(why)) => Err(decode_failed(
+                status::VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT,
+                &why,
+            )),
             Err(VideoError::Malfunction(why)) => {
-                Err(self.failed(status::VIDEO_DECODER_MALFUNCTION, why))
+                Err(decode_failed(status::VIDEO_DECODER_MALFUNCTION, &why))
             }
         }
     }
@@ -320,9 +424,11 @@ fn encoder_status(error: &VideoError) -> OsStatus {
 impl<P: Platform> EncoderBackend for VtEncoderBackend<P> {
     fn open(&self, config: &EncoderConfig) -> Result<Box<dyn BackendEncoder>, OsStatus> {
         let encoder = self.video.guest_encoder(config).map_err(|error| {
+            reims_vgpu_vulkan::answer::count_kind(VT_ENCODER_OPEN_FAILED);
             log::warn!(
-                target: "reims_vgpu::graphics::vt",
-                "hardware video: no VideoToolbox encoder of {:?} at {}x{}: {error}",
+                target: "reims_vgpu::graphics::vt", kind:% = error;
+                "hardware video: no VideoToolbox encoder of {:?} at {}x{}: {error} \
+                 ({VT_ENCODER_OPEN_FAILED}; the rest are counted)",
                 config.settings.profile,
                 config.settings.width,
                 config.settings.height
@@ -346,35 +452,33 @@ struct VtEncoder<P: Platform> {
     views: LentViews<P>,
     device: P::Device,
     kept: Kept<Option<Result<P::Buffer, String>>>,
-    /// The reasons an encode failed, or a view has no buffer, each logged once.
+    /// The reasons a view has no buffer, each logged once.
     said: Vec<String>,
 }
 
-impl<P: Platform> VtEncoder<P> {
-    /// Logs why `error` failed an encode, once an encoder for each reason, and its status.
-    fn failed(&mut self, error: &VideoError) -> OsStatus {
-        let why = error.to_string();
-        if !self.said.contains(&why) {
-            log::warn!(
-                target: "reims_vgpu::graphics::vt",
-                "hardware video: a VideoToolbox encode failed: {why}"
-            );
-            self.said.push(why);
-        }
-        encoder_status(error)
-    }
+/// The status of an encode that `error` failed: counted ([`VT_ENCODE_FAILED`]), and logged once
+/// a boot for each kind of reason, the logger's kind being the reason's class
+/// (docs/conventions.md).
+fn encode_failed(error: &VideoError) -> OsStatus {
+    reims_vgpu_vulkan::answer::count_kind(VT_ENCODE_FAILED);
+    log::warn!(
+        target: "reims_vgpu::graphics::vt", kind:% = error;
+        "hardware video: a VideoToolbox encode failed: {error} ({VT_ENCODE_FAILED}; the rest are \
+         counted)"
+    );
+    encoder_status(error)
+}
 
-    /// `coded` as the session takes it: each failed frame with its status.
-    fn statuses(&mut self, coded: Vec<Coded<VideoError>>) -> Vec<Coded<OsStatus>> {
-        (coded.into_iter())
-            .map(|coded| {
-                coded.map_err(|failed| FailedSample {
-                    id: failed.id,
-                    error: failed.error.map(|error| self.failed(&error)),
-                })
+/// `coded` as the session takes it: each failed frame with its status.
+fn statuses(coded: Vec<Coded<VideoError>>) -> Vec<Coded<OsStatus>> {
+    (coded.into_iter())
+        .map(|coded| {
+            coded.map_err(|failed| FailedSample {
+                id: failed.id,
+                error: failed.error.map(|error| encode_failed(&error)),
             })
-            .collect()
-    }
+        })
+        .collect()
 }
 
 impl<P: Platform> BackendEncoder for VtEncoder<P> {
@@ -383,13 +487,13 @@ impl<P: Platform> BackendEncoder for VtEncoder<P> {
         source: &dyn LentSurface,
         frame: &SourceFrame,
     ) -> Result<Vec<Coded<OsStatus>>, OsStatus> {
-        let Some(GuestSurface(surface)) = source.as_any().downcast_ref::<GuestSurface>() else {
-            return Err(self.failed(&VideoError::Malfunction(
+        let Some(GuestSurface(surface, _)) = source.as_any().downcast_ref::<GuestSurface>() else {
+            return Err(encode_failed(&VideoError::Malfunction(
                 "a source no guest lent".to_owned(),
             )));
         };
         let layout = layout_of(&surface.surface)
-            .map_err(|why| self.failed(&VideoError::Unsupported(why)))?;
+            .map_err(|why| encode_failed(&VideoError::Unsupported(why)))?;
         let view = view_of(
             &mut self.kept,
             &self.views,
@@ -425,15 +529,15 @@ impl<P: Platform> BackendEncoder for VtEncoder<P> {
             Err(error) => Err(error),
         };
         match coded {
-            Ok(coded) => Ok(self.statuses(coded)),
-            Err(error) => Err(self.failed(&error)),
+            Ok(coded) => Ok(statuses(coded)),
+            Err(error) => Err(encode_failed(&error)),
         }
     }
 
     fn flush(&mut self) -> Result<Vec<Coded<OsStatus>>, OsStatus> {
         match self.encoder.flush() {
-            Ok(coded) => Ok(self.statuses(coded)),
-            Err(error) => Err(self.failed(&error)),
+            Ok(coded) => Ok(statuses(coded)),
+            Err(error) => Err(encode_failed(&error)),
         }
     }
 
@@ -442,9 +546,41 @@ impl<P: Platform> BackendEncoder for VtEncoder<P> {
             .reconfigure(config)
             .map_err(|error| match error {
                 VideoError::Unsupported(_) => status::PROPERTY_NOT_SUPPORTED,
-                error => self.failed(&error),
+                error => encode_failed(&error),
             })
     }
+}
+
+/// The arm's answer `decoded` to a decode that began at `since`: at once, but where it failed
+/// while work the hardware began, which may still write the guest's surface, ran past its
+/// deadline and is kept until the device is done with it ([`kept_since`]; NVDEC's copies into the
+/// surface's registered pages, VA-API's video processing into its import, and the VA-API arm's
+/// GPU copy into the surface, `vaapi`'s `gpu_copy`). That answer waits on
+/// `clock` until the device is done, counted ([`VT_DECODE_STALL_HELD`]) and logged once a boot
+/// for each kind of its error, up to `within`; past it, the process dies ([`hold_while_kept`]).
+/// The session gives the surface back to the guest only with the answer, so no write of the
+/// hardware's lands in it once it is the guest's again, and a device reset's wait for the
+/// session's message in hand outlasts them.
+fn answered_once_written<T>(
+    clock: &dyn Runtime,
+    since: KeptMark,
+    within: Duration,
+    decoded: Result<T, VideoError>,
+) -> Result<T, VideoError> {
+    if let Err(error) = &decoded
+        && kept_since(since)
+    {
+        reims_vgpu_vulkan::answer::count_kind(VT_DECODE_STALL_HELD);
+        log::warn!(
+            kind:% = error;
+            "hardware video: a VideoToolbox decode failed ({error}) while the hardware's work, \
+             which may still write the guest's surface, ran past its deadline: its answer, and \
+             the surface's return to the guest, wait until the device is done, up to {within:?}, \
+             and the process dies past it (counted as {VT_DECODE_STALL_HELD})"
+        );
+        hold_while_kept(clock, since, within, IN_SURFACE, error);
+    }
+    decoded
 }
 
 /// The layout of the surface `record` describes, as the kext read it of the IOSurface: its
@@ -547,8 +683,494 @@ fn region_layout(layout: &SurfaceLayout, region: TileRegion) -> Result<SurfaceLa
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
+    use crate::platform::counted;
     use reims_vgpu_graphics::wire::RgfxVtSurfacePlane;
+    use reims_vgpu_video::core::device_wait::{Lingering, Unfinished};
+    use reims_vgpu_video::core::runtime::StdRuntime;
+    use reims_vgpu_vulkan::core::testkit::FakePlatform;
+    use reims_vgpu_vulkan::core::testkit::capture::catch_death;
+
+    /// The error a stalled write's decode fails with.
+    const STALLED: &str = "the hardware's write ran past its deadline";
+
+    /// A stalled write's work, kept until its device is done with it, once the flag is set.
+    struct Stuck(Arc<AtomicBool>);
+
+    impl Unfinished for Stuck {
+        fn finished(&mut self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// The arm's answer to a decode whose write into the guest's surface ran past its deadline,
+    /// as NVDEC's copy into the surface's registered pages, or VA-API's video processing into its
+    /// import, fails: the work kept on this thread until `done` is set.
+    fn stalled(done: &Arc<AtomicBool>) -> Result<bool, VideoError> {
+        let kept = Box::new(Stuck(Arc::clone(done)));
+        Lingering::process(&StdRuntime::shared()).keep("a test's stalled write", kept);
+        Err(VideoError::Malfunction(STALLED.to_owned()))
+    }
+
+    /// How long into a test's hold its device finishes the stalled write ([`done_while`]).
+    const DONE_AFTER: Duration = Duration::from_millis(300);
+
+    /// `f`'s value, with `done` set [`DONE_AFTER`] into it on a thread of its own, as a device
+    /// that finishes the stalled write then.
+    fn done_while<R>(done: &AtomicBool, f: impl FnOnce() -> R) -> R {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(DONE_AFTER);
+                done.store(true, Ordering::SeqCst);
+            });
+            f()
+        })
+    }
+
+    /// Each failed decode and encode is counted, and its line logged once a boot for each kind of
+    /// reason, the class of its text: two reasons of one class make one warn line, and one of
+    /// another class a second.
+    #[test]
+    fn a_failed_decode_or_encode_is_counted_each_time_and_logged_once_a_kind() {
+        use reims_vgpu_vulkan::core::logging;
+        use reims_vgpu_vulkan::core::sync::Mutex;
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        assert!(logging::set_hook(
+            log::LevelFilter::Warn,
+            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+        ));
+        let (decodes, encodes) = (counted(VT_DECODE_FAILED), counted(VT_ENCODE_FAILED));
+        for why in [
+            "a slice past its NAL unit at 16",
+            "a slice past its NAL unit at 32",
+            "no reference picture 3",
+        ] {
+            let bad = status::VIDEO_DECODER_BAD_DATA;
+            assert_eq!(decode_failed(bad, why), bad);
+        }
+        for error in [
+            VideoError::Malfunction("the session ended at frame 1".to_owned()),
+            VideoError::Malfunction("the session ended at frame 2".to_owned()),
+            VideoError::Unsupported("a 4:4:4 source".to_owned()),
+        ] {
+            assert_eq!(encode_failed(&error), encoder_status(&error));
+        }
+        logging::clear_hook();
+        assert_eq!(counted(VT_DECODE_FAILED), decodes + 3);
+        assert_eq!(counted(VT_ENCODE_FAILED), encodes + 3);
+        let lines = lines.lock().clone();
+        let of = |what: &str| (lines.iter()).filter(|line| line.contains(what)).count();
+        assert_eq!(of("a VideoToolbox decode failed"), 2, "{lines:?}");
+        assert_eq!(of("a VideoToolbox encode failed"), 2, "{lines:?}");
+    }
+
+    /// An arm's video that makes no encoder: a width past 4096 is one it does not encode, any
+    /// other its malfunction.
+    struct NoEncoders;
+
+    impl GraphicsVideo<FakePlatform> for NoEncoders {
+        fn caps(&self) -> Vec<reims_vgpu_graphics::wire::RgfxVideoCodecCaps> {
+            Vec::new()
+        }
+
+        fn session(
+            &self,
+            _codec: u32,
+            _direction: u32,
+        ) -> Option<Arc<dyn super::super::decode::GraphicsVideoSession<FakePlatform>>> {
+            None
+        }
+
+        fn guest_encoder(
+            &self,
+            config: &EncoderConfig,
+        ) -> Result<Box<dyn GuestEncoder<FakePlatform>>, VideoError> {
+            let width = config.settings.width;
+            Err(if width > 4096 {
+                VideoError::Unsupported(format!("a width of {width}"))
+            } else {
+                VideoError::Malfunction("no session 1".to_owned())
+            })
+        }
+    }
+
+    /// An arm's video that asks its decoders' output buffers in the pictures' own alignments, as
+    /// VideoToolbox's on a Mac host does (`super::super::videotoolbox`).
+    struct PicturesOwn;
+
+    impl GraphicsVideo<FakePlatform> for PicturesOwn {
+        fn caps(&self) -> Vec<reims_vgpu_graphics::wire::RgfxVideoCodecCaps> {
+            Vec::new()
+        }
+
+        fn session(
+            &self,
+            _codec: u32,
+            _direction: u32,
+        ) -> Option<Arc<dyn super::super::decode::GraphicsVideoSession<FakePlatform>>> {
+            None
+        }
+
+        fn guest_output_alignment(&self, _: u32, _: u32, _: u32) -> OutputAlignment {
+            OutputAlignment::PICTURES_OWN
+        }
+
+        fn guest_tile_alignment(&self) -> OutputAlignment {
+            OutputAlignment::PICTURES_OWN
+        }
+    }
+
+    /// The decoders' output buffers are asked in their arm's alignments: those the host's
+    /// drivers write in place by default, the VA-API and NVDEC arms' answer, which neither
+    /// overrides (rows of 512 bytes at 1080p, 4096 at 240x135, planes on a page; tiles' rows of
+    /// 512), and the pictures' own where the arm answers them, as VideoToolbox's does.
+    #[test]
+    fn the_decoders_ask_the_output_buffers_in_their_arms_alignments() {
+        use reims_vgpu_graphics::region::Region;
+
+        use super::super::decode::GraphicsDecoder;
+
+        let p = Arc::new(FakePlatform::new());
+        let region = Arc::new(Region::new(0x10_0000).unwrap());
+        let dec = GraphicsDecoder::<FakePlatform>::new(Arc::clone(&p), region);
+        let backend = |video: Arc<dyn GraphicsVideo<FakePlatform>>| {
+            VtBackend::new(video, dec.lent_views(), p.device(), StdRuntime::shared())
+        };
+        let drivers = backend(Arc::new(NoEncoders));
+        for (width, height, sample_bytes, row) in [
+            (1920, 1080, 1, 512),
+            (1920, 1080, 2, 512),
+            (3840, 2160, 1, 512),
+            (240, 135, 1, 4096),
+        ] {
+            let alignment = drivers.output_alignment(width, height, sample_bytes);
+            let what = format!("{width}x{height}, {sample_bytes}-byte samples");
+            assert_eq!(
+                alignment,
+                OutputAlignment::in_place_of_drivers(width, height, sample_bytes),
+                "{what}"
+            );
+            assert_eq!(alignment, OutputAlignment { row, plane: 4096 }, "{what}");
+        }
+        assert_eq!(
+            drivers.tile_alignment(),
+            OutputAlignment::TILES_IN_PLACE_OF_DRIVERS
+        );
+        let own = backend(Arc::new(PicturesOwn));
+        for (width, height, sample_bytes) in [(1920, 1080, 1), (1920, 1080, 2), (240, 135, 1)] {
+            assert_eq!(
+                own.output_alignment(width, height, sample_bytes),
+                OutputAlignment {
+                    row: 64,
+                    plane: 256
+                },
+                "{width}x{height}, {sample_bytes}-byte samples"
+            );
+        }
+        assert_eq!(own.tile_alignment(), OutputAlignment::PICTURES_OWN);
+    }
+
+    /// Each encoder session the arm makes no encoder for is refused with the error's status,
+    /// counted ([`VT_ENCODER_OPEN_FAILED`]), and logged at WARN once a boot for each kind of
+    /// reason: two widths it does not encode and one malfunction make two lines.
+    #[test]
+    fn an_encoder_the_arm_makes_none_of_is_counted_each_time_and_logged_once_a_kind() {
+        use reims_vgpu_graphics::region::Region;
+        use reims_vgpu_video::codec::encode::{EncoderSettings, Profile};
+        use reims_vgpu_vulkan::core::logging;
+        use reims_vgpu_vulkan::core::sync::Mutex;
+
+        use super::super::decode::GraphicsDecoder;
+
+        let p = Arc::new(FakePlatform::new());
+        let region = Arc::new(Region::new(0x10_0000).unwrap());
+        let dec = GraphicsDecoder::<FakePlatform>::new(Arc::clone(&p), region);
+        let backend = VtEncoderBackend::new(Arc::new(NoEncoders), dec.lent_views(), p.device());
+        let config = |width| EncoderConfig {
+            settings: EncoderSettings::new(Profile::H264High, width, 1080),
+            quality: None,
+        };
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        assert!(logging::set_hook(
+            log::LevelFilter::Warn,
+            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+        ));
+        let before = counted(VT_ENCODER_OPEN_FAILED);
+        for (width, refused) in [
+            (8192, status::PARAMETER),
+            (6144, status::PARAMETER),
+            (1920, status::VIDEO_ENCODER_MALFUNCTION),
+        ] {
+            assert_eq!(backend.open(&config(width)).err(), Some(refused));
+        }
+        logging::clear_hook();
+        assert_eq!(counted(VT_ENCODER_OPEN_FAILED), before + 3);
+        let lines = lines.lock().clone();
+        let said = (lines.iter())
+            .filter(|line| line.contains("no VideoToolbox encoder of"))
+            .count();
+        assert_eq!(said, 2, "{lines:?}");
+    }
+
+    /// A decode that failed while the hardware's write into the guest's surface ran past its
+    /// deadline, the device done with the write inside the hold, is answered only once the
+    /// device is done: its error as the arm gave it, the process living, the held stall counted.
+    /// The session gives the surface back with the answer (`rels`), so not before either.
+    #[test]
+    fn a_stalled_decode_is_answered_once_the_device_is_done_with_its_write() {
+        let runtime = StdRuntime::shared();
+        let held = counted(VT_DECODE_STALL_HELD);
+        let done = Arc::new(AtomicBool::new(false));
+        let since = KeptMark::here();
+        let decoded = stalled(&done);
+        let started = runtime.now();
+        let within = Duration::from_secs(10);
+        let answer = done_while(&done, || {
+            catch_death(|| answered_once_written(&*runtime, since, within, decoded))
+        });
+        let waited = runtime.elapsed_since(started);
+        assert!(
+            done.load(Ordering::SeqCst),
+            "answered once the device was done"
+        );
+        assert!(waited >= DONE_AFTER, "{waited:?}");
+        assert_eq!(answer, Ok(Err(VideoError::Malfunction(STALLED.to_owned()))));
+        assert_eq!(counted(VT_DECODE_STALL_HELD), held + 1);
+    }
+
+    /// Each decode answered only once its stalled write is done is counted
+    /// ([`VT_DECODE_STALL_HELD`]), and the first of each kind of its error is logged at WARN, the
+    /// rest at debug (docs/conventions.md): two errors of two kinds twice each make two lines.
+    #[test]
+    fn each_held_stall_is_counted_and_logged_once_a_kind() {
+        use reims_vgpu_vulkan::core::logging;
+        use reims_vgpu_vulkan::core::sync::Mutex;
+
+        let runtime = StdRuntime::shared();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        assert!(logging::set_hook(
+            log::LevelFilter::Warn,
+            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+        ));
+        let held = counted(VT_DECODE_STALL_HELD);
+        let within = Duration::from_secs(10);
+        for _ in 0..2 {
+            for bad in [STALLED, "the hardware's copies ran past their deadline"] {
+                let done = Arc::new(AtomicBool::new(false));
+                let since = KeptMark::here();
+                let _ = stalled(&done);
+                let decoded = Err::<bool, _>(VideoError::Malfunction(bad.to_owned()));
+                let answer = done_while(&done, || {
+                    answered_once_written(&*runtime, since, within, decoded)
+                });
+                assert!(answer.is_err(), "{answer:?}");
+            }
+        }
+        logging::clear_hook();
+        assert_eq!(counted(VT_DECODE_STALL_HELD), held + 4);
+        let lines = lines.lock().clone();
+        let said = (lines.iter())
+            .filter(|line| line.contains("ran past its deadline: its answer"))
+            .count();
+        assert_eq!(said, 2, "{lines:?}");
+    }
+
+    /// One whose write the device is not done with within the hold ends the process, at a fault
+    /// of the decode: the surface never goes back to the guest while the hardware may write it.
+    #[test]
+    fn a_stalled_decode_whose_write_outlives_the_hold_ends_the_process() {
+        let runtime = StdRuntime::shared();
+        let stuck = Arc::new(AtomicBool::new(false));
+        let since = KeptMark::here();
+        let decoded = stalled(&stuck);
+        let within = Duration::from_millis(300);
+        let started = runtime.now();
+        let died = catch_death(|| answered_once_written(&*runtime, since, within, decoded));
+        assert_eq!(died, Err(super::super::decode::op_fault("").site()));
+        assert!(
+            runtime.elapsed_since(started) >= within,
+            "held to its bound"
+        );
+        stuck.store(true, Ordering::SeqCst);
+    }
+
+    /// A decode that fails with no work of the hardware's kept since it began, or lands, is
+    /// answered at once, whatever was kept before it or by another thread, and counts nothing.
+    #[test]
+    fn a_decode_with_no_work_kept_since_it_began_is_answered_at_once() {
+        let runtime = StdRuntime::shared();
+        let held = counted(VT_DECODE_STALL_HELD);
+        let before = Arc::new(AtomicBool::new(false));
+        let _ = stalled(&before);
+        let since = KeptMark::here();
+        let elsewhere = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            scope.spawn(|| stalled(&elsewhere));
+        });
+        let within = Duration::from_secs(10);
+        let started = runtime.now();
+        let bad: Result<bool, VideoError> = Err(VideoError::BadData(
+            "a slice that does not parse".to_owned(),
+        ));
+        let answer = answered_once_written(&*runtime, since, within, bad.clone());
+        assert_eq!(answer, bad);
+        assert_eq!(
+            answered_once_written(&*runtime, since, within, Ok(true)),
+            Ok(true)
+        );
+        assert!(runtime.elapsed_since(started) < Duration::from_secs(1));
+        assert_eq!(counted(VT_DECODE_STALL_HELD), held);
+        for done in [&before, &elsewhere] {
+            done.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// An arm whose every decode's write into the guest's surface runs past its deadline
+    /// ([`stalled`]), its work kept until `done` is set; it counts its decodes.
+    struct StallingArm {
+        done: Arc<AtomicBool>,
+        decodes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl GuestDecoder<FakePlatform> for StallingArm {
+        fn decode(
+            &mut self,
+            _parameter_sets: &[u8],
+            _au: &[u8],
+            _output: &GuestOutput<'_, FakePlatform>,
+        ) -> Result<bool, VideoError> {
+            self.decodes.fetch_add(1, Ordering::SeqCst);
+            stalled(&self.done)
+        }
+    }
+
+    /// A session's decoder (`VtDecoder`) whose arm's write into the surface the guest lent stalls
+    /// answers the session only once the device is done with the write: `land` holds the arm's
+    /// error ([`answered_once_written`]) until then, the process living, the held stall counted,
+    /// and the session's `rels` of the surface comes only with the answer. The surface is mapped
+    /// through the decoder's views of guest RAM as a `VT_MESSAGE`'s lend is.
+    #[test]
+    fn a_session_s_stalled_decode_is_answered_once_the_device_is_done_with_its_write() {
+        use reims_vgpu_graphics::region::Region;
+        use reims_vgpu_vulkan::core::memory::descriptor::{
+            GuestPhysicalRange, MemoryMapDescriptor,
+        };
+        use reims_vgpu_vulkan::core::memory::map::MemoryMap;
+        use reims_vgpu_vulkan::core::testkit::GuestRam;
+
+        use super::super::VtSurface;
+        use super::super::decode::GraphicsDecoder;
+
+        /// The guest RAM's first byte.
+        const RAM: u64 = 0x10_0000;
+        let p = Arc::new(FakePlatform::new());
+        let page = (p.vm().page_size())
+            .max(reims_vgpu_vulkan::core::memory::PAGE_SIZE)
+            .max(4096);
+        let region = Arc::new(Region::new(0x10_0000).unwrap());
+        let mut dec = GraphicsDecoder::<FakePlatform>::new(Arc::clone(&p), region);
+        let ram = GuestRam::with_range(RAM, 8 * page).unwrap();
+        p.fake_vm().adopt(&ram);
+        let mut desc = MemoryMapDescriptor::new();
+        for r in ram.ranges() {
+            desc.add_range(GuestPhysicalRange {
+                physical_address: r.physical_address,
+                physical_length: r.physical().physical_length,
+                host_address: r.host(),
+            });
+        }
+        dec.set_guest_memory(MemoryMap::new(Arc::clone(&p), &desc).unwrap(), Arc::new(()));
+        let done = Arc::new(AtomicBool::new(false));
+        let decodes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut decoder = VtDecoder {
+            decoder: Box::new(StallingArm {
+                done: Arc::clone(&done),
+                decodes: Arc::clone(&decodes),
+            }),
+            views: dec.lent_views(),
+            device: p.device(),
+            clock: StdRuntime::shared(),
+            kept: VecDeque::new(),
+            said: Vec::new(),
+            tiles: None,
+        };
+        let record = nv12();
+        let surface = GuestSurface::new(VtSurface {
+            surface: record,
+            runs: vec![(RAM, record.length.next_multiple_of(page))],
+            table: false,
+        });
+        let held = counted(VT_DECODE_STALL_HELD);
+        let runtime = StdRuntime::shared();
+        let started = runtime.now();
+        let answer = done_while(&done, || {
+            catch_death(|| decoder.decode(&[], &[0, 0, 0, 1, 0x26, 0x01], &surface))
+        });
+        let waited = runtime.elapsed_since(started);
+        assert_eq!(decodes.load(Ordering::SeqCst), 1, "the arm decoded it");
+        assert!(
+            done.load(Ordering::SeqCst),
+            "answered once the device was done"
+        );
+        assert!(waited >= DONE_AFTER, "{waited:?}");
+        assert_eq!(answer, Ok(Err(status::VIDEO_DECODER_MALFUNCTION)));
+        assert_eq!(counted(VT_DECODE_STALL_HELD), held + 1);
+        // The session lets go of it with its `rels`, which this test stands in for.
+        surface.letting_go();
+    }
+
+    /// The runs of the `n`th of a pool's 1080p `420v` surfaces, each in a run of its own.
+    fn pool_runs(n: u64) -> Vec<(u64, u64)> {
+        vec![(0x1_0000_0000 + n * 0x40_0000, 0x30_0000)]
+    }
+
+    /// A pool lends its surfaces in rotation, as a movie player's decoder session's does (the
+    /// module doc: 14 surfaces, each lent again after up to 11 others): each surface's view is
+    /// made once, and every later lend of it finds its view kept.
+    #[test]
+    fn a_pool_lent_in_rotation_makes_each_surface_s_view_once() {
+        let mut kept: Kept<(), u64> = VecDeque::new();
+        let mut made = Vec::new();
+        for _ in 0..3 {
+            for n in 0..14 {
+                let view = kept_or_made(&mut kept, &pool_runs(n), 0x2f_7600, || {
+                    made.push(n);
+                    Ok(n)
+                });
+                assert_eq!(view.map(|(v, _)| *v), Ok(n));
+            }
+        }
+        assert_eq!(made, (0..14).collect::<Vec<_>>());
+    }
+
+    /// Past [`VIEWS_KEPT`] surfaces the oldest view goes: a surface lent again after as many
+    /// others is made again, and the newest are kept.
+    #[test]
+    fn past_the_views_kept_the_oldest_view_goes() {
+        let mut kept: Kept<(), u64> = VecDeque::new();
+        let mut made = 0;
+        let mut lend = |kept: &mut Kept<(), u64>, n: u64| {
+            kept_or_made(kept, &pool_runs(n), 0x2f_7600, || {
+                made += 1;
+                Ok(n)
+            })
+            .map(|(v, _)| *v)
+        };
+        let all = VIEWS_KEPT as u64 + 1;
+        for n in 0..all {
+            assert_eq!(lend(&mut kept, n), Ok(n));
+        }
+        assert_eq!(lend(&mut kept, all - 1), Ok(all - 1));
+        assert_eq!(lend(&mut kept, 0), Ok(0));
+        assert_eq!(kept.len(), VIEWS_KEPT);
+        assert_eq!(made, all + 1);
+    }
 
     /// A 64x48 `420v` surface of two planes, as the kext writes its record.
     fn nv12() -> RgfxVtSurface {

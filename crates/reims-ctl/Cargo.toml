@@ -18,6 +18,8 @@ anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive", "env", "wrap_help"] }
 crc32fast = "1.5.2"
 flate2 = "1.1.10"
+# A new VM's random MAC (vm.rs), from the OS's random source, as reims-restore takes its nonces.
+getrandom = "0.4.3"
 # An x86-64 VM's OpenCore config.plist, for the Mac it presents (opencore.rs).
 plist = "1.10.1"
 # The viewer's frames for the kitty and iTerm2 image protocols (view/encode.rs).
@@ -32,6 +34,10 @@ serde_json = "1.0.153"
 sha2 = "0.11.1"
 shlex = "2.0.1"
 toml = "1.1.2"
+# Writes reims-ctl's TOML records (a VM's vm.toml, the registry, the install's and the migrations'
+# records) over their files as they are, keeping what another build of reims-ctl wrote there in
+# its place and form (record.rs).
+toml_edit = "0.25.17"
 # Downloads that release's zip from its release page (ambrosia.rs), with rustls, as reims-restore
 # downloads from Apple.
 ureq = "3.5.1"

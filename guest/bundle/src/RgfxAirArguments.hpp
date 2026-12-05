@@ -348,6 +348,9 @@ struct RgfxAirNode {
 	bool hasLocation = false, indexIsGlobal = false, countIsGlobal = false;
 	uint32_t index = 0, count = 0;
 	uint64_t indexGlobal = UINT64_MAX, countGlobal = UINT64_MAX;
+	// Those globals' names in the module (empty where it names none), which Metal's refusal of a
+	// location the values do not decide prints (RgfxInvalidLocationError).
+	std::string indexGlobalName, countGlobalName;
 	RgfxAirAccess access = RgfxAirAccess::Unknown;
 	bool hasAddressSpace = false, hasBufferSize = false, hasTypeSize = false, hasTypeAlign = false;
 	uint32_t addressSpace = 0, bufferSize = 0, typeSize = 0, typeAlign = 0;
@@ -534,7 +537,9 @@ RgfxAirModuleCache &rgfxAirModules();
 // constant's value (none where the function has no value for it, any value where the constant's
 // node in `air.function_constants` does not read), `air.is_function_constant_defined` whether it
 // has one, `air.normalize_function_constant_predicate` 1 for a value other
-// than 0. In the entry point's body it propagates the values those globals then hold through the
+// than 0; an integer `and` with 0 gives 0 and an `or` with all ones gives all ones, whatever the
+// other operand holds, as a select on a condition it does not know gives the value both its arms
+// give. In the entry point's body it propagates the values those globals then hold through the
 // branches, switches, selects and phis they decide (sparse conditional constant propagation), and
 // counts as used each argument a live instruction of a reachable block reads: an instruction is
 // live where it stores, writes memory by an atomic or a fence, returns, branches on a value no
@@ -565,6 +570,13 @@ bool rgfxAirSpecialise(const RgfxAirEntries &module, const RgfxAirEntry &entry, 
 // empty).
 bool rgfxAirConstantGlobals(const RgfxAirEntries &module, const RgfxFunctionConstant *values, uint32_t count,
                             std::map<uint64_t, int64_t> &out);
+
+// The globals of `module` where no values specialise it (a function made by name): its
+// initialisers run with every constant's value, and whether it is defined
+// (`air.is_function_constant_defined`), unknown, so a global holds an integer only where the
+// initialisers compute it whatever the constants are. False where the module has no code the
+// reader follows (`out` then empty).
+bool rgfxAirUnspecialisedGlobals(const RgfxAirEntries &module, std::map<uint64_t, int64_t> &out);
 
 // How many times the process ran a module's initialisers and followed an entry point's body,
 // each specialisation's and each pass of rgfxAirSpecialise's (tests).

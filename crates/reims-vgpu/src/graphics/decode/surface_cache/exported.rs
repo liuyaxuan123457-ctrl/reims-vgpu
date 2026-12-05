@@ -3,14 +3,16 @@
 //! A cache made for the host's video (exportable for NVDEC, a dma-buf for VA-API:
 //! [`super::CacheMaker::make`]) of a surface of two planes, a 4:2:0 picture's luma and chroma,
 //! takes a surface of the platform's at the first texture the guest makes over one of its planes'
-//! whole extent, in a plain shape: each plane an image of `R8Unorm` and `RG8Unorm` (8-bit samples)
-//! or `R16Unorm` and `RG16Unorm` (16-bit), of `ShaderRead | RenderTarget | PixelFormatView`, so a
-//! guest texture over the plane in another format of the texel's size (an `R8Uint`) is a view of
-//! it, in the memory the host's video imports through the surface's handle
-//! (`GpuDevice::new_exported_surface`, on Unix hosts). The planes are the cache's plane shapes,
-//! which the bound never drops. Each plane holds room for a coded picture's rows below its own (a
-//! multiple of 64 luma rows, 32 chroma), for VA-API's decodes into it; the pitch and each plane's
-//! start are multiples of 256, as VA-API's imports and CUDA's copies take them.
+//! whole extent, in a plain shape, or one that writes it ("Writes", below): each plane an image
+//! of `R8Unorm` and `RG8Unorm` (8-bit samples) or `R16Unorm` and `RG16Unorm` (16-bit), of
+//! `ShaderRead | ShaderWrite | RenderTarget | PixelFormatView`, so a guest texture over the plane
+//! in another format of the texel's size (an `R8Uint`) is a view of it, in the memory the host's
+//! video imports through the surface's handle (`GpuDevice::new_exported_surface`, on Unix hosts).
+//! The platform decides the surface's form for that usage, in place or its copy form (below). The
+//! planes are the cache's plane shapes, which the bound never drops. Each plane holds room for a
+//! coded picture's rows below its own (a multiple of 64 luma rows, 32 chroma), for VA-API's
+//! decodes into it; the pitch and each plane's start are multiples of 256, as VA-API's imports
+//! and CUDA's copies take them.
 //!
 //! The surface's memory holds undefined bytes at its make, and the planes owe their fill from the
 //! cache's buffer, as any new shape does. A decode that takes a new cache's first fill as met,
@@ -36,6 +38,34 @@
 //! for it, 14 of 14 on the 780M, 1.9 ms at the median and 2.6 ms at most (26.1 ms in all), and
 //! 12 of 14 on the 3090, 0.23 ms and 0.32 ms; of the 1080p surfaces' first ops, 4 of 21 on the
 //! 780M (0.78 ms at most) and 7 of 28 on the 3090 (0.89 ms).
+//!
+//! **Writes.** A guest texture over a plane whole that takes storage (`shapes`, "The shape")
+//! while declaring `ShaderWrite` and no use the planes are not asked, no `ShaderAtomic` and not
+//! the Unknown usage, is a view of the plane's image too (`Caches::writable_plane`), as a
+//! recording's colour conversion writes its NV12 or P010 through `R8Uint` and `RG8Uint`, or
+//! `R16Uint` and `RG16Uint`, textures; such a writer asks the surface where it comes first. So
+//! no storage shape lies beside the plane, and no copy between two follows its write (rule 1):
+//! the write leaves the plane shape dirty, as any write leaves its shape. A texture that
+//! declares `ShaderAtomic` or the Unknown usage takes the storage shape of its extent, beside
+//! the plane, as before, and so does any texture of that extent once the cache holds that
+//! storage shape, which serves every texture of it. On Windows the drawn planes are asked no
+//! write (`DRAWN_USAGE`): each lies over a Direct3D 11 texture bound `RENDER_TARGET |
+//! SHADER_RESOURCE`, which rt imports with no storage use, so a texture that writes such a
+//! plane takes the storage shape of its extent, which rule 1 keeps current with the plane by
+//! copies, counted (`rt-shape-order-case`, `rt-shape-order-copies`; docs/video/bugs.md D31).
+//!
+//! **Encodes.** An encode whose luma and chroma textures show the planes whole reads the
+//! surface's planes, the images (`Caches::encode_planes`), where the cache has its surface,
+//! neither plane owes a fill or waits for one, and no guest texture over the cache's buffer
+//! lives: rule 1 keeps the planes current with every shape of theirs at each encoder's end, so
+//! they hold the frame. Its command buffer, of video alone, writes nothing back first where every
+//! write the buffer lacks is a plane's (`SurfaceCaches::writes_back_planes_alone`) and its video
+//! ops read the block by encodes alone (an encode names it and its use writes nothing): the
+//! buffer stays without the planes' writes, which a later copy out of the cache writes back as
+//! before, and the encode's op waits on the CPU for no fill of the cache. A write the buffer
+//! lacks of another shape is written back first, as before, and the encode reads the planes all
+//! the same. Elsewhere the encode reads the buffer, as on Windows, whose encodes read the buffer
+//! always: the buffer then holds the newer bytes, or takes them in the fill the op waits for.
 //!
 //! A decode whose luma and chroma textures show the planes whole is given the surface's planes
 //! (`Caches::surface_targets`), and its picture lands there, by the hardware or by a copy into
@@ -107,6 +137,28 @@
 //! that waited for a make, with `video-drawn-spares-wait-ns` their nanoseconds waited and
 //! `video-drawn-spares-wait-max-ns` the longest wait; `video-drawn-spares-made`, the spares made;
 //! and `video-drawn-spares-dropped`, those let go of untaken.
+//!
+//! **The landing record.** In the per-shape form, each decode op over a cache made for the host's
+//! video is counted by where its picture lands and why ([`PictureLanding`], a code each): in the
+//! cache's surface, its surface asked by a texture made before any decode op over the cache
+//! landed in its buffer (`video-landing-surface-texture-first`) or after one did
+//! (`video-landing-surface-decode-first`); or in the cache's buffer, at the IOSurface's own
+//! layout, which the host's video may decline to write in place: where the decode's textures do
+//! not show both planes whole in the one cache (`video-landing-buffer-decode-part`); where the
+//! cache has no two-plane layout to make a surface of (`video-landing-buffer-no-layout`); where
+//! no texture over a plane of its layout, at the plane's place and pitch, took a shape of the
+//! cache before the op (`video-landing-buffer-no-texture`); where the first such texture took a
+//! shape other than the plane's whole plain one, so no surface was asked
+//! (`video-landing-buffer-texture-other`); where a texture of the plane's whole shape asked the
+//! surface and the decode was not given its planes, the surface not made by then
+//! (`video-landing-buffer-surface-asked`); where the platform made none
+//! (`video-landing-buffer-surface-refused`); and where it made one that was not taken, a shape
+//! of a plane held since the ask (`video-landing-buffer-surface-untaken`). Each cache's first
+//! landing in its buffer, and its first in its surface after one in its buffer, is logged at
+//! `debug` under the target `reims_vgpu::graphics::video_landing` (off by default; the library's
+//! log filter switches it on), with the layouts asked: the cache's planes, the first texture's
+//! shape and whether it came before the cache's first decode op, the surface's state, and the
+//! decode's textures' places.
 
 use std::sync::Arc;
 
@@ -120,7 +172,7 @@ use reims_vgpu_vulkan::core::platform::resource::{
 };
 #[cfg(unix)]
 use reims_vgpu_vulkan::core::platform::resource::{
-    ExportedSurface, SurfaceDesc, SurfaceHandle, SurfaceMemory, SurfacePlaneDesc,
+    ExportedSurface, SurfaceDesc, SurfaceHandle, SurfaceMemory, SurfacePlaneDesc, Texture as _,
 };
 use reims_vgpu_vulkan::core::platform::values::PagesPlane;
 use reims_vgpu_vulkan::core::raise::refusals;
@@ -132,6 +184,8 @@ use reims_vgpu_vulkan::core::raise::Raise;
 
 #[cfg(windows)]
 use super::super::super::drawn::{DrawnPlanes, DrawnTarget};
+#[cfg(unix)]
+use super::super::TEXTURE_USAGE_WRITES;
 #[cfg(unix)]
 use super::super::video::SurfaceTarget;
 #[cfg(windows)]
@@ -155,8 +209,17 @@ const PLANE_FORMATS: [(u64, [u64; 2]); 2] = [(1, [10, 30]), (2, [20, 60])];
 #[cfg(windows)]
 const DRAWN_FORMATS: [(u64, [u64; 2]); 2] = [(1, [10, 23]), (2, [20, 53])];
 
-/// A plane image's usage: `ShaderRead | RenderTarget | PixelFormatView`.
-const PLANE_USAGE: u64 = 0x1 | 0x4 | 0x10;
+/// A plane image's usage: `ShaderRead | ShaderWrite | RenderTarget | PixelFormatView`, so a
+/// texture over a plane whole that writes it is a view of it (module doc, "Writes").
+#[cfg(unix)]
+const PLANE_USAGE: u64 = 0x1 | 0x2 | 0x4 | 0x10;
+
+/// A drawn plane image's usage, on Windows: `ShaderRead | RenderTarget | PixelFormatView`. Its
+/// Direct3D 11 texture is bound `RENDER_TARGET | SHADER_RESOURCE`, with no
+/// `UNORDERED_ACCESS`, which rt imports with no storage use, so no write is asked of it (module
+/// doc, "Writes"; docs/video/bugs.md D31).
+#[cfg(windows)]
+const DRAWN_USAGE: u64 = 0x1 | 0x4 | 0x10;
 
 /// Each plane's start after the first a multiple of this many bytes, and a dma-buf's pitch:
 /// VA-API's imports of a surface's planes take them on 256. An exportable surface's pitch is a
@@ -227,6 +290,83 @@ pub(super) struct CacheSurface<P: Platform> {
     /// A decode given the planes answered no picture ([`skipped`]): the command buffer wrote
     /// nothing of the cache.
     skipped: bool,
+    /// The cache was made for the host's video, whatever layout its ask gave: its decodes are
+    /// counted in the landing record (module doc, "The landing record").
+    for_video: bool,
+    /// Why the surface asked is not the cache's, where the platform made none or it was not
+    /// taken: the record's kind for a decode that then lands in the buffer.
+    unmade: Option<PictureLanding>,
+    /// What came first of a texture over a plane and a decode op, for the landing record.
+    order: Order,
+}
+
+/// Which came first, for a video cache, of the first texture made over a plane of its surface's
+/// layout and its first decode op, and the shape that texture asked: what the landing record
+/// names (module doc, "The landing record"; [`CacheSurface::landing`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Order {
+    /// The first texture made over a plane of the cache's surface's layout, at the plane's place
+    /// and pitch, that took a new shape of the cache: its shape's key, and whether a decode op
+    /// over the cache came before it.
+    texture: Option<(ShapeKey, bool)>,
+    /// A decode op over the cache came.
+    decoded: bool,
+    /// A decode op over the cache landed in its buffer.
+    in_buffer: bool,
+    /// The record's line was given for the cache's first landing in its buffer, and for its
+    /// first in its surface after one in its buffer.
+    said: [bool; 2],
+}
+
+/// Where a decode op over a video cache's planes lands its picture, and why, a code each (module
+/// doc, "The landing record").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PictureLanding {
+    /// In the surface, asked by a texture made before any decode op over the cache landed in its
+    /// buffer.
+    SurfaceTextureFirst,
+    /// In the surface, after a decode op over the cache landed in its buffer.
+    SurfaceDecodeFirst,
+    /// In the buffer: the decode's textures do not show both planes whole in the one cache.
+    DecodePart,
+    /// In the buffer: the cache has no two-plane layout to make a surface of.
+    NoLayout,
+    /// In the buffer: no texture over a plane of the cache's layout took a shape of the cache
+    /// before the op.
+    NoTexture,
+    /// In the buffer: the first such texture took a shape other than the plane's whole plain
+    /// one, so no surface was asked.
+    TextureOther,
+    /// In the buffer: a texture of the plane's whole shape asked the surface before the op, and
+    /// the decode was not given its planes: the surface not made by then.
+    SurfaceAsked,
+    /// In the buffer: the surface asked, and the platform made none.
+    SurfaceRefused,
+    /// In the buffer: the surface asked and made, and not taken, a shape of a plane held since
+    /// the ask.
+    SurfaceUntaken,
+}
+
+impl PictureLanding {
+    /// The code it is counted by.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::SurfaceTextureFirst => "video-landing-surface-texture-first",
+            Self::SurfaceDecodeFirst => "video-landing-surface-decode-first",
+            Self::DecodePart => "video-landing-buffer-decode-part",
+            Self::NoLayout => "video-landing-buffer-no-layout",
+            Self::NoTexture => "video-landing-buffer-no-texture",
+            Self::TextureOther => "video-landing-buffer-texture-other",
+            Self::SurfaceAsked => "video-landing-buffer-surface-asked",
+            Self::SurfaceRefused => "video-landing-buffer-surface-refused",
+            Self::SurfaceUntaken => "video-landing-buffer-surface-untaken",
+        }
+    }
+
+    /// Whether the picture lands in the cache's surface.
+    fn in_surface(self) -> bool {
+        matches!(self, Self::SurfaceTextureFirst | Self::SurfaceDecodeFirst)
+    }
 }
 
 impl<P: Platform> CacheSurface<P> {
@@ -235,12 +375,128 @@ impl<P: Platform> CacheSurface<P> {
     pub(super) fn new(video: Option<VideoMemory>, layout: Option<&[PagesPlane]>) -> Self {
         let planes = layout.and_then(|planes| <[PagesPlane; 2]>::try_from(planes).ok());
         CacheSurface {
+            for_video: video.is_some(),
             video: video.zip(planes),
             asked: false,
             made: None,
             landed: false,
             skipped: false,
+            unmade: None,
+            order: Order::default(),
         }
+    }
+
+    /// The surface asked is not the cache's, as `why` says ([`PictureLanding::SurfaceRefused`],
+    /// [`PictureLanding::SurfaceUntaken`]), for the landing record.
+    pub(super) fn unmade(&mut self, why: PictureLanding) {
+        if self.asked && self.made.is_none() {
+            self.unmade = Some(why);
+        }
+    }
+
+    /// Notes a texture of the shape `key` that takes a new shape of the cache, for the landing
+    /// record: the first over a plane of the cache's surface's layout, at the plane's place and
+    /// pitch, is kept, with whether a decode op came before it.
+    fn texture_made(&mut self, key: &ShapeKey) {
+        let Some((_, layout)) = &self.video else {
+            return;
+        };
+        let over = usize::try_from(key.plane).ok().and_then(|n| layout.get(n));
+        let over = over.is_some_and(|laid| {
+            laid.offset == key.offset && laid.bytes_per_row == key.bytes_per_row
+        });
+        if over && self.order.texture.is_none() {
+            self.order.texture = Some((*key, self.order.decoded));
+        }
+    }
+
+    /// The landing record's kind of a decode op over the cache (module doc, "The landing
+    /// record"), whose textures show both planes whole in it where `whole`, given the surface's
+    /// planes where `apart`; and the cache's side of the record's line where it is given: for the
+    /// cache's first landing in its buffer, and for its first in its surface after one in its
+    /// buffer. `None` for a cache not made for the host's video.
+    pub(super) fn landing(
+        &mut self,
+        whole: bool,
+        apart: bool,
+    ) -> Option<(PictureLanding, Option<String>)> {
+        if !self.for_video {
+            return None;
+        }
+        self.order.decoded = true;
+        let landing = if apart {
+            match self.order.in_buffer {
+                true => PictureLanding::SurfaceDecodeFirst,
+                false => PictureLanding::SurfaceTextureFirst,
+            }
+        } else if !whole {
+            PictureLanding::DecodePart
+        } else if self.video.is_none() {
+            PictureLanding::NoLayout
+        } else if self.asked {
+            match (self.made.is_some(), self.unmade) {
+                (false, Some(why)) => why,
+                _ => PictureLanding::SurfaceAsked,
+            }
+        } else if self.order.texture.is_some() {
+            PictureLanding::TextureOther
+        } else {
+            PictureLanding::NoTexture
+        };
+        let side = usize::from(landing == PictureLanding::SurfaceDecodeFirst);
+        let say = (landing == PictureLanding::SurfaceDecodeFirst || !landing.in_surface())
+            && !std::mem::replace(&mut self.order.said[side], true);
+        self.order.in_buffer |= !landing.in_surface();
+        Some((landing, say.then(|| self.record_line(landing))))
+    }
+
+    /// The cache's side of the landing record's line for a decode that lands as `landing` says:
+    /// the cache's planes, its first texture over one and whether it came before the cache's
+    /// first decode op, and its surface's state.
+    fn record_line(&self, landing: PictureLanding) -> String {
+        let planes = match &self.video {
+            Some((_, [luma, chroma])) => {
+                let plane = |p: &PagesPlane| {
+                    format!(
+                        "at {} rows of {}, {} bytes by {} rows",
+                        p.offset, p.bytes_per_row, p.row_bytes, p.rows
+                    )
+                };
+                format!("luma {}, chroma {}", plane(luma), plane(chroma))
+            }
+            None => "none of two planes".to_owned(),
+        };
+        let texture = match self.order.texture {
+            Some((k, decoded)) => format!(
+                "plane {} at {} rows of {}, {} by {} of {}-byte texels, {}, {} the cache's first \
+                 decode op",
+                k.plane,
+                k.offset,
+                k.bytes_per_row,
+                k.width,
+                k.height,
+                k.texel_bytes,
+                if k.storage { "storage" } else { "plain" },
+                if decoded { "after" } else { "before" }
+            ),
+            None => "none".to_owned(),
+        };
+        let surface = match (self.asked, self.made.is_some(), self.unmade) {
+            (false, _, _) => "not asked".to_owned(),
+            (true, true, _) => "asked and made".to_owned(),
+            (true, false, Some(why)) => format!("asked, not the cache's ({})", why.code()),
+            (true, false, None) => "asked, not made yet".to_owned(),
+        };
+        format!(
+            "a decode lands in its device cache's {} ({}); the cache's planes: {planes}; its first \
+             texture over a plane: {texture}; its surface: {surface}",
+            if landing.in_surface() {
+                "surface"
+            } else {
+                "buffer"
+            },
+            landing.code()
+        )
     }
 
     /// Whether the cache has its surface.
@@ -282,6 +538,7 @@ impl<P: Platform> CacheSurface<P> {
         key: &ShapeKey,
         shapes: &ShapeTable<P::Texture>,
     ) -> Option<(VideoMemory, [ShapeKey; 2], u64, [u64; 2])> {
+        self.texture_made(key);
         if self.asked || key.storage {
             return None;
         }
@@ -535,8 +792,93 @@ pub(super) fn planes_filled<P: Platform>(surface: &CacheSurface<P>) {
     }
 }
 
+impl<P: Platform> SurfaceCaches<P> {
+    /// The platform made no surface the block at `block`'s cache asked, counted, and noted for
+    /// the landing record (module doc, "The landing record").
+    fn surface_refused(&mut self, block: u64) {
+        self.counts.shapes.surfaces_refused += 1;
+        if let Some(cache) = self.by_block.get_mut(&block) {
+            cache.surface.unmade(PictureLanding::SurfaceRefused);
+        }
+    }
+}
+
+impl<P: Platform> Caches<P> {
+    /// Counts a decode op over the block at `block`'s cache in the landing record, in the
+    /// per-shape form, for a cache made for the host's video (module doc, "The landing record"):
+    /// its textures show both planes whole in the cache where `whole`, and it was given the
+    /// surface's planes where `apart`. The cache's side of the record's line where it is given
+    /// ([`CacheSurface::landing`]).
+    pub(crate) fn note_landing(&self, block: u64, whole: bool, apart: bool) -> Option<String> {
+        let (landing, line) = {
+            let mut state = self.state.lock();
+            if !state.shaped {
+                return None;
+            }
+            state
+                .by_block
+                .get_mut(&block)?
+                .surface
+                .landing(whole, apart)?
+        };
+        reims_vgpu_vulkan::answer::count_kind(landing.code());
+        line
+    }
+}
+
 #[cfg(unix)]
 impl<P: Platform> SurfaceCaches<P> {
+    /// Whether an encode of the block at `block`'s cache reads its surface's planes (module doc,
+    /// "Encodes"): the cache has its surface, neither plane shape owes a fill or waits for one
+    /// asked and not made, and no guest texture over the cache's buffer itself lives, which
+    /// writes the buffer rather than a shape.
+    pub(super) fn encode_reads_planes(&self, block: u64) -> bool {
+        let Some(cache) = self.by_block.get(&block) else {
+            return false;
+        };
+        let Some(made) = cache.surface.made.as_ref() else {
+            return false;
+        };
+        let current =
+            |key: &ShapeKey| (cache.shapes.iter()).any(|s| s.plane && s.key == *key && !s.owed);
+        made.keys.iter().all(current) && !self.fill_deferred(block) && !cache.unshaped_live()
+    }
+
+    /// Whether every write the block at `block`'s cache's buffer lacks is a plane shape's: each
+    /// dirty shape, and each shape the deferred copies asked of it note dirty, is one of its
+    /// surface's planes (module doc, "Encodes").
+    pub(super) fn writes_back_planes_alone(&self, block: u64) -> bool {
+        let Some(cache) = self.by_block.get(&block) else {
+            return false;
+        };
+        (cache.shapes.iter()).all(|s| !s.dirty || s.plane)
+            && (self.dirty_since(block).iter()).all(|&id| cache.shapes.plane_of(id).is_some())
+    }
+
+    /// [`Caches::writable_plane`]'s find, under the caches' lock, for a texture that takes
+    /// storage of the shape `key` declaring `usage`: the plane shape of `key`'s extent of the
+    /// block at `block`'s cache, where its image takes every use `usage` declares, used now: a
+    /// reference to it and its image, counted found. `None` where the block has no cache, or its
+    /// cache holds the storage shape of `key`'s extent, which serves every texture of it
+    /// (`shapes`, "The shape"); `Some(None)` where it holds no such plane shape.
+    fn find_writable_plane(
+        &mut self,
+        block: u64,
+        key: &ShapeKey,
+        usage: u64,
+    ) -> Option<Option<Held<P::Texture>>> {
+        let now = self.tick_shapes();
+        let cache = self.by_block.get_mut(&block)?;
+        if cache.shapes.holds(&key.as_storage()) {
+            return None;
+        }
+        let takes = |image: &P::Texture| usage & !image.usage() == 0;
+        let found = (cache.shapes.find_plane(&key.as_plain(), now, takes))
+            .map(|(reference, shape)| (reference, shape.image.clone_ref()));
+        self.counts.shapes.found += u64::from(found.is_some());
+        Some(found)
+    }
+
     /// [`Caches::plane_shape`]'s ask, under the caches' lock: the surface to ask of the block at
     /// `block`'s cache for the shape `key` ([`CacheSurface::ask`]).
     fn surface_ask(&mut self, block: u64, key: &ShapeKey) -> Option<SurfaceAsk> {
@@ -565,9 +907,11 @@ impl<P: Platform> SurfaceCaches<P> {
         let taken = cache.surface.asked && !cache.surface.is_made();
         let held = (cache.shapes.iter()).any(|s| ask.keys.iter().any(|k| s.key.same_plane(k)));
         if !taken || held || memory.layout().len() != 2 {
+            cache.surface.unmade(PictureLanding::SurfaceUntaken);
             return unplaced(planes, memory);
         }
         let Ok(images) = <[P::Texture; 2]>::try_from(planes) else {
+            cache.surface.unmade(PictureLanding::SurfaceUntaken);
             return (None, (Vec::new(), Some(memory)));
         };
         let now = super::tick(&mut self.shape_clock, self.shape_now.as_ref());
@@ -670,7 +1014,7 @@ impl<P: Platform> Caches<P> {
             }
         };
         let Some(made) = made else {
-            self.state.lock().counts.shapes.surfaces_refused += 1;
+            self.state.lock().surface_refused(block);
             return None;
         };
         let clears = plane_clears(platform, block, &made.planes);
@@ -683,6 +1027,49 @@ impl<P: Platform> Caches<P> {
             );
         }
         found
+    }
+
+    /// The planes of the block at `block`'s surface, luma's image and chroma's, where an encode of
+    /// it reads them ([`SurfaceCaches::encode_reads_planes`]; module doc, "Encodes"): rule 1 keeps
+    /// them current with every shape of their planes at each encoder's end, so they hold the frame
+    /// whether the encode's begin wrote them back or not. `None` otherwise, for the encode to read
+    /// the cache's buffer, which then holds the newer bytes, or takes them in the fill the op
+    /// waits for.
+    pub(crate) fn encode_planes(&self, block: u64) -> Option<[P::Texture; 2]> {
+        let state = self.state.lock();
+        if !state.encode_reads_planes(block) {
+            return None;
+        }
+        let made = state.by_block.get(&block)?.surface.made.as_ref()?;
+        Some([made.planes[0].clone_ref(), made.planes[1].clone_ref()])
+    }
+
+    /// The plane image a texture that takes storage, of the shape `key` over the block at
+    /// `block`'s cache, views where it writes a plane of the cache's surface whole (module doc,
+    /// "Writes"): where `usage`, the usage it declares, asks `ShaderWrite` and no use the planes
+    /// are not asked ([`PLANE_USAGE`]: no `ShaderAtomic`, and not the Unknown usage), the plane
+    /// shape of `key`'s extent, made with its surface where the cache asks it now
+    /// ([`Self::plane_shape`]), where its image takes every use `usage` declares: a reference to
+    /// it and its image. `None` otherwise, for the caller to take the storage shape of `key` as
+    /// before: in the default form, where the cache holds the storage shape of `key`'s extent,
+    /// which serves every texture of it, and where `key`'s extent is no plane's whole.
+    pub(crate) fn writable_plane(
+        &self,
+        platform: &P,
+        device: &P::Device,
+        block: u64,
+        key: &ShapeKey,
+        usage: u64,
+    ) -> Option<Held<P::Texture>> {
+        let writes = usage & TEXTURE_USAGE_WRITES != 0 && usage & !PLANE_USAGE == 0;
+        if !writes || self.shape_maker.get().is_none() {
+            return None;
+        }
+        if let Some(found) = self.lock().find_writable_plane(block, key, usage)? {
+            return Some(found);
+        }
+        let held = self.plane_shape(platform, device, block, &key.as_plain())?;
+        (usage & !held.1.usage() == 0).then_some(held)
     }
 
     /// The planes of the block at `block`'s surface (module doc), as the targets of a decode that
@@ -795,7 +1182,7 @@ impl DrawnAsk {
             pixel_format: self.formats[n],
             width: self.keys[n].width,
             height: self.keys[n].height,
-            usage: PLANE_USAGE,
+            usage: DRAWN_USAGE,
             bind_flags: bind_flags[n],
         });
         match device.import_d3d11_surface(ON, &planes) {
@@ -890,6 +1277,18 @@ impl<P: Platform> CacheSurface<P> {
 
 #[cfg(windows)]
 impl<P: Platform> SurfaceCaches<P> {
+    /// Whether an encode reads the block at `block`'s surface's planes, as on Unix hosts: never on
+    /// Windows, whose encodes read the cache's buffer (module doc, "Encodes").
+    pub(super) fn encode_reads_planes(&self, _block: u64) -> bool {
+        false
+    }
+
+    /// Whether every write the block's buffer lacks is a plane shape's, as on Unix hosts: taken
+    /// as not on Windows, where no encode reads the planes.
+    pub(super) fn writes_back_planes_alone(&self, _block: u64) -> bool {
+        false
+    }
+
     /// The Direct3D 11 textures under the planes of the blocks `counts` names whose caches still
     /// hold their make's zeros where a decode took their first fill as met
     /// ([`super::SurfaceCache::zeros`]) as a command buffer that used them finishes, and that
@@ -938,9 +1337,11 @@ impl<P: Platform> SurfaceCaches<P> {
         let taken = cache.surface.asked && !cache.surface.is_made();
         let held = (cache.shapes.iter()).any(|s| ask.keys.iter().any(|k| s.key.same_plane(k)));
         if !taken || held {
+            cache.surface.unmade(PictureLanding::SurfaceUntaken);
             return (None, (planes, Some((memory, drawn))));
         }
         let Ok(images) = <[P::Texture; 2]>::try_from(planes) else {
+            cache.surface.unmade(PictureLanding::SurfaceUntaken);
             return (None, (Vec::new(), Some((memory, drawn))));
         };
         let now = super::tick(&mut self.shape_clock, self.shape_now.as_ref());
@@ -1009,7 +1410,7 @@ impl<P: Platform> Caches<P> {
         let spare_ask = (ask.clone(), device.recoveries());
         let spare = spares.and_then(|spares| spares.take(&spare_ask));
         let Some((made, drawn)) = spare.or_else(|| ask.make_for::<P>(device, &draw, block)) else {
-            self.state.lock().counts.shapes.surfaces_refused += 1;
+            self.state.lock().surface_refused(block);
             return None;
         };
         if let Some(spares) = spares {
@@ -1025,6 +1426,26 @@ impl<P: Platform> Caches<P> {
             );
         }
         found
+    }
+
+    /// The planes an encode of the block at `block` reads, as on Unix hosts: none on Windows,
+    /// whose encodes read the cache's buffer (module doc, "Encodes").
+    pub(crate) fn encode_planes(&self, _block: u64) -> Option<[P::Texture; 2]> {
+        None
+    }
+
+    /// The plane image a texture that takes storage views where it writes a plane whole, as on
+    /// Unix hosts: none on Windows, whose drawn planes are asked no write ([`DRAWN_USAGE`];
+    /// module doc, "Writes"), so such a texture takes the storage shape of its extent.
+    pub(crate) fn writable_plane(
+        &self,
+        _platform: &P,
+        _device: &P::Device,
+        _block: u64,
+        _key: &ShapeKey,
+        _usage: u64,
+    ) -> Option<Held<P::Texture>> {
+        None
     }
 
     /// The planes of the block at `block`'s surface over Direct3D 11 textures (module doc), as
@@ -1132,6 +1553,137 @@ mod tests {
             );
         }
     }
+
+    /// The landing record (module doc, "The landing record"): each decode op over a video cache
+    /// is counted by where its picture lands and why, which names what came first of the first
+    /// texture over a plane of the cache's layout and its first decode op, and the shape that
+    /// texture asked; the cache's side of the record's line is given for its first landing in its
+    /// buffer, and for its first in its surface after one in its buffer.
+    #[test]
+    fn a_decodes_landing_records_what_came_first_and_the_shape_asked() {
+        use super::PictureLanding::*;
+        use reims_vgpu_vulkan::core::testkit::FakePlatform;
+
+        let new = || {
+            CacheSurface::<FakePlatform>::new(Some(VideoMemory::DmaBuf), Some(nv12().as_slice()))
+        };
+        let kind = |s: &mut CacheSurface<FakePlatform>, whole: bool, apart: bool| {
+            s.landing(whole, apart).expect("a video cache's").0
+        };
+        let line = |s: &mut CacheSurface<FakePlatform>, whole: bool, apart: bool| {
+            (s.landing(whole, apart).expect("a video cache's").1).expect("the record's line")
+        };
+        let shapes = ShapeTable::default();
+        let keys = plane_keys(&nv12(), 1).expect("NV12's planes");
+
+        // The decode op first: its picture lands in the buffer, the line given once.
+        let mut s = new();
+        let said = line(&mut s, true, false);
+        assert!(
+            said.contains("buffer (video-landing-buffer-no-texture)"),
+            "{said}"
+        );
+        assert!(
+            said.contains("luma at 0 rows of 2048, 1920 bytes by 1080 rows"),
+            "{said}"
+        );
+        assert!(
+            said.contains("texture over a plane: none; its surface: not asked"),
+            "{said}"
+        );
+        assert_eq!(s.landing(true, false), Some((NoTexture, None)));
+        // A texture of the luma plane's whole shape then asks the surface, after the decode op:
+        // a decode lands in the buffer until the surface is the cache's, then in the surface,
+        // the decode first, that line given once.
+        assert!(s.plane_keys_to_ask(&keys[0], &shapes).is_some());
+        assert_eq!(kind(&mut s, true, false), SurfaceAsked);
+        let said = line(&mut s, true, true);
+        assert!(
+            said.contains("surface (video-landing-surface-decode-first)"),
+            "{said}"
+        );
+        let texture = "plane 0 at 0 rows of 2048, 1920 by 1080 of 1-byte texels, plain, after";
+        assert!(said.contains(texture), "{said}");
+        assert_eq!(s.landing(true, true), Some((SurfaceDecodeFirst, None)));
+
+        // The texture first: the picture lands in the surface, no line given; a decode whose
+        // textures do not show both planes whole lands in the buffer.
+        let mut s = new();
+        assert!(s.plane_keys_to_ask(&keys[1], &shapes).is_some());
+        assert_eq!(s.landing(true, true), Some((SurfaceTextureFirst, None)));
+        assert_eq!(kind(&mut s, false, false), DecodePart);
+        assert_eq!(kind(&mut s, true, true), SurfaceDecodeFirst);
+
+        // A first texture over a plane of another shape asks no surface: the plane's whole extent
+        // in storage, and another extent at the plane's place and pitch.
+        for other in [
+            keys[0].as_storage(),
+            ShapeKey {
+                height: 720,
+                ..keys[0]
+            },
+        ] {
+            let mut s = new();
+            assert!(s.plane_keys_to_ask(&other, &shapes).is_none());
+            let said = line(&mut s, true, false);
+            assert!(
+                said.contains("(video-landing-buffer-texture-other)"),
+                "{said}"
+            );
+            assert!(
+                said.contains("before the cache's first decode op"),
+                "{said}"
+            );
+        }
+        // A texture at neither plane's place and pitch is no texture over a plane.
+        let mut s = new();
+        let elsewhere = ShapeKey {
+            offset: 0x10_0000,
+            ..keys[0]
+        };
+        assert!(s.plane_keys_to_ask(&elsewhere, &shapes).is_none());
+        assert_eq!(kind(&mut s, true, false), NoTexture);
+
+        // The surface asked, and the platform made none, or made one not taken; nothing is noted
+        // of a surface not asked.
+        for why in [SurfaceRefused, SurfaceUntaken] {
+            let mut s = new();
+            s.unmade(why);
+            assert!(s.plane_keys_to_ask(&keys[0], &shapes).is_some());
+            s.unmade(why);
+            let said = line(&mut s, true, false);
+            assert!(
+                said.contains(&format!("asked, not the cache's ({})", why.code())),
+                "{said}"
+            );
+            assert_eq!(kind(&mut s, true, false), why);
+        }
+
+        // A video cache with no two-plane layout; and a cache not made for the video, which the
+        // record does not count.
+        let mut s = CacheSurface::<FakePlatform>::new(Some(VideoMemory::DmaBuf), None);
+        assert_eq!(kind(&mut s, true, false), NoLayout);
+        let mut s = CacheSurface::<FakePlatform>::new(None, Some(nv12().as_slice()));
+        assert_eq!(s.landing(true, false), None);
+
+        // Each kind its own code.
+        let all = [
+            SurfaceTextureFirst,
+            SurfaceDecodeFirst,
+            DecodePart,
+            NoLayout,
+            NoTexture,
+            TextureOther,
+            SurfaceAsked,
+            SurfaceRefused,
+            SurfaceUntaken,
+        ];
+        let mut codes: Vec<_> = all.iter().map(|k| k.code()).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), all.len());
+        assert!(codes.iter().all(|c| c.starts_with("video-landing-")));
+    }
 }
 
 /// The rt platform's surfaces over the Direct3D 11 textures that reims-vgpu-video's plane draws
@@ -1152,8 +1704,11 @@ mod rt_windows_tests {
         let platform = Arc::new(RtPlatform::new());
         crate::entry::run(|_| {
             let device = platform.system_default_device().expect("an rt device");
-            let draw = reims_vgpu_video::vaapi::PlaneDraw::new(device.host_gpu().luid)
-                .expect("the plane draws on the device's adapter");
+            let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
+            let hold = crate::graphics::video_host::STALL_HOLD;
+            let draw =
+                reims_vgpu_video::vaapi::PlaneDraw::new(device.host_gpu().luid, runtime, hold)
+                    .expect("the plane draws on the device's adapter");
             let draw = Arc::new(draw);
             let sizes: [(u64, u64); 2] = [(64, 48), (32, 24)];
             for ((texel, views), (_, elements)) in PLANE_FORMATS.iter().zip(&DRAWN_FORMATS) {
@@ -1167,7 +1722,7 @@ mod rt_windows_tests {
                     pixel_format: views[n],
                     width: sizes[n].0,
                     height: sizes[n].1,
-                    usage: PLANE_USAGE,
+                    usage: DRAWN_USAGE,
                     bind_flags: bind_flags[n],
                 });
                 let made = (device.import_d3d11_surface(ON, &planes))
@@ -1190,6 +1745,7 @@ mod rt_windows_tests {
 #[cfg(windows)]
 mod drawn_tests {
     use reims_vgpu_graphics::ops::{RGFX_SURFACE_USE_WRITES, RgfxOpSurfaceUse};
+    use reims_vgpu_video::core::runtime::StdRuntime;
     use reims_vgpu_video::vaapi::PlaneDraw;
     use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CommandQueue as _};
     use reims_vgpu_vulkan::core::platform::values::TextureDesc;
@@ -1248,7 +1804,7 @@ mod drawn_tests {
                 pixel_format: PLANE_FORMATS[0].1[n],
                 width: 64 >> n,
                 height: 48 >> n,
-                usage: PLANE_USAGE,
+                usage: DRAWN_USAGE,
                 ..TextureDesc::default()
             });
             (r.device.new_texture(ON, &desc).unwrap()).expect("a plane's image")
@@ -1324,7 +1880,9 @@ mod drawn_tests {
     #[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
     fn a_decode_into_a_new_drawn_cache_fills_no_plane_shape_and_waits_for_none() {
         let r = cached();
-        let draw = Arc::new(PlaneDraw::new(None).expect("the plane draws"));
+        let hold = crate::graphics::video_host::STALL_HOLD;
+        let draw =
+            Arc::new(PlaneDraw::new(None, StdRuntime::shared(), hold).expect("the plane draws"));
         let (drawn, owed, _) = drawn_cache(&r, &draw);
         let queue = r.device.new_command_queue().unwrap();
         let cb = queue.command_buffer(ON).unwrap().unwrap();
@@ -1370,7 +1928,9 @@ mod drawn_tests {
         use reims_vgpu_vulkan::core::testkit::impls::resource::MAKE_MEMORY;
         use reims_vgpu_vulkan::core::testkit::objects::{CompleteOn, Model};
         use zerocopy::{FromBytes as _, IntoBytes as _};
-        let draw = Arc::new(PlaneDraw::new(None).expect("the plane draws"));
+        let hold = crate::graphics::video_host::STALL_HOLD;
+        let draw =
+            Arc::new(PlaneDraw::new(None, StdRuntime::shared(), hold).expect("the plane draws"));
         for whole in [true, false] {
             let mut r = cached();
             r.dec.hold_resource_ids(0, 1);
@@ -1442,7 +2002,9 @@ mod drawn_tests {
     #[test]
     #[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
     fn a_drawn_cache_no_picture_lands_in_owes_nothing_after_the_finish() {
-        let draw = Arc::new(PlaneDraw::new(None).expect("the plane draws"));
+        let hold = crate::graphics::video_host::STALL_HOLD;
+        let draw =
+            Arc::new(PlaneDraw::new(None, StdRuntime::shared(), hold).expect("the plane draws"));
         for answer in [None, Some(false)] {
             let r = cached();
             let (drawn, owed, memory) = drawn_cache(&r, &draw);

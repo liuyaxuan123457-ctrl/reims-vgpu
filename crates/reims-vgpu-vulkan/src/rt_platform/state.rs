@@ -12,10 +12,10 @@
 //!   command buffer committed before its give-back has completed (`super::texture`'s
 //!   `OwnIndices::give_back`). Its `gpuResourceID` is rt's, the index and the
 //!   translator's word of its descriptor, and its `resourceIndex` the index.
-//!   `supportArgumentBuffers` changes nothing: every state has an index. rt refuses a cubic filter
-//!   (`rt-refused-gap`), a state past the device's samplers (`rt-refused-limit`), and a state the
-//!   guest places at an index it did not reserve, on a rule of rt's own (`rt-refused-ours`): nil,
-//!   counted.
+//!   `supportArgumentBuffers` changes nothing: every state has an index. A cubic filter (Metal's
+//!   undeclared filter 2) is made and filters as nearest, as an x86 Mac's does. rt refuses a state
+//!   past the device's samplers (`rt-refused-limit`), and a state the guest places at an index it
+//!   did not reserve, on a rule of rt's own (`rt-refused-ours`): nil, counted.
 //! - **A depth-stencil state** is rt's, which holds no Vulkan object: a draw under it sets its
 //!   tests as dynamic state. Its `gpuResourceID` is 0 and its `resourceIndex` raises, as the
 //!   host's stubs answer below Apple10 (measured on the M3 Max).
@@ -195,6 +195,7 @@ pub fn new_sampler_state(device: &RtObj<RtDevice>, desc: &SamplerDesc) -> Option
     match device.rt().new_sampler_state(&descriptor, index) {
         Ok(made) => {
             super::diag::sampler(&descriptor);
+            super::precision::noted(SAMPLER, made.precision_note());
             Some(RtObj::new(RtSampler {
                 rt: made,
                 device: device.clone_ref(),
@@ -218,7 +219,11 @@ pub fn new_depth_stencil_state(
     desc: &DepthStencilDesc,
 ) -> Option<RtObj<rt::DepthStencilState>> {
     match rt_depth_stencil_descriptor(desc) {
-        Ok(descriptor) => Some(RtObj::new(device.rt().new_depth_stencil_state(&descriptor))),
+        Ok(descriptor) => {
+            let made = device.rt().new_depth_stencil_state(&descriptor);
+            super::precision::noted(DEPTH_STENCIL, made.precision_note());
+            Some(RtObj::new(made))
+        }
         Err(why) => refused_metal(DEPTH_STENCIL, &why),
     }
 }
@@ -347,8 +352,9 @@ mod tests {
     /// Sampler and depth-stencil states on the GPU the test holds: one the guest does not place
     /// takes the platform's highest sampler index, the next the one below; one the guest places
     /// at a reserved index takes it, and at an index not reserved is rt's refusal on a rule of its
-    /// own (`Refusal::IndicesNotGranted`), nil, counted; a value rt has none of and a cubic filter
-    /// nil, counted. A depth-stencil state's ID is 0 and its index raises.
+    /// own (`Refusal::IndicesNotGranted`), nil, counted; a value rt has none of nil, counted. A
+    /// cubic filter (Metal's undeclared filter 2) is a sampler state, filtered as nearest as an
+    /// x86 Mac's is, with no gap counted. A depth-stencil state's ID is 0 and its index raises.
     #[test]
     fn states_on_vulkan() {
         let platform = RtPlatform::new();
@@ -399,8 +405,8 @@ mod tests {
             min_filter: Some(2),
             ..SamplerDesc::default()
         };
-        assert!(sampler(&cubic).is_none());
-        assert_eq!(counted(gap), before + 1);
+        assert!(sampler(&cubic).is_some());
+        assert_eq!(counted(gap), before);
 
         let depth = device.new_depth_stencil_state(&DepthStencilDesc::default());
         let depth = depth

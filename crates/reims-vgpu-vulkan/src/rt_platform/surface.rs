@@ -14,8 +14,8 @@
 //! rt's submissions copy into and back: in once a change of the block's bytes (its acquire
 //! among them), for the next submission that uses the texture, and not for one that only reads
 //! it again. Each make is counted by its form
-//! ([`SURFACES_IN_PLACE_CODE`], [`SURFACES_COPIED_CODE`]); the process's first copy form writes a
-//! line naming rt's reason and the spec.
+//! ([`SURFACES_IN_PLACE_CODE`], [`SURFACES_COPIED_CODE`]); the first copy form of each reason
+//! writes a line naming it and the spec (docs/conventions.md).
 //!
 //! **Each export a new fd.** rt gives one fd of the memory as it makes the surface, which the
 //! surface keeps; each export answers a duplicate of it (`dup`), the caller's own, as an import
@@ -26,16 +26,25 @@
 //! the planes' acquire from the other API's queue family, recorded ahead of every command buffer
 //! committed after it, with the contract of an exported block's (`super::export`, "The acquire").
 //!
+//! **Its records.** A recording ([`crate::recorder`]) holds the surface as metal2vulkan's replay
+//! format's exported surface: its make on the device
+//! ([`NEW_EXPORTED_SURFACE`](crate::recorder::NEW_EXPORTED_SURFACE)), the surface the object
+//! its result names, then each plane's texture on it
+//! ([`SURFACE_PLANE`](crate::recorder::SURFACE_PLANE)), each export
+//! ([`EXPORT_SURFACE`](crate::recorder::EXPORT_SURFACE)), each acquire of what the other API
+//! wrote ([`SURFACE_WRITES_DONE`](crate::recorder::SURFACE_WRITES_DONE)), and the surface's
+//! `release` as its memory's last reference goes.
+//!
 //! **Refusals.** Where rt makes no surface the call answers `None`, counted
-//! ([`SURFACE_REFUSED_CODE`]), the process's first with a line naming rt's error and the spec,
-//! and the caller keeps the planes in images of its own.
+//! ([`SURFACE_REFUSED_CODE`]), the first of each kind of rt's error with a line naming it and the
+//! spec (docs/conventions.md), and the caller keeps the planes in images of its own.
 
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use metal2vulkan_runtime as rt;
 
+use crate::core::num::ToU64 as _;
 use crate::core::platform::resource::{
     ExportedMemory, ExportedSurface, SurfaceDesc, SurfaceHandle, SurfaceMemory, SurfacePlaneLayout,
 };
@@ -43,6 +52,7 @@ use crate::core::platform::values::TextureDesc;
 
 use super::descriptor::rt_texture_descriptor;
 use super::device::RtDevice;
+use super::unbuilt::classed;
 use super::{RtObj, RtPlatform, texture};
 
 /// The log target of the surfaces' lines.
@@ -62,12 +72,6 @@ const TEXTURE_TYPE_2D: u64 = 2;
 
 /// `MTLResourceStorageModePrivate`, in `MTLResourceOptions`: the planes' storage.
 const STORAGE_PRIVATE: u64 = 2 << 4;
-
-/// Whether the process refused a surface yet.
-static REFUSED_SAID: AtomicBool = AtomicBool::new(false);
-
-/// Whether the process made a surface in the copy form yet.
-static COPIED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// What an exported surface keeps of its export (the module's docs).
 struct RtSurfaceMemory {
@@ -107,29 +111,74 @@ fn plane_texture(desc: &SurfaceDesc<'_>, plane: usize) -> Option<TextureDesc> {
     })
 }
 
-/// Counts rt's refusal `why` of the surface `desc` ([`SURFACE_REFUSED_CODE`]); the process's
-/// first writes its line.
+/// Counts rt's refusal `why` of the surface `desc` ([`SURFACE_REFUSED_CODE`]); the first of each
+/// kind of `why` writes its line, the rest at debug (docs/conventions.md).
 fn refused(desc: &SurfaceDesc<'_>, why: &dyn std::fmt::Display) {
     crate::answer::count_kind(SURFACE_REFUSED_CODE);
-    if !REFUSED_SAID.swap(true, Ordering::Relaxed) {
-        log::warn!(
-            target: TARGET,
-            kind:% = SURFACE_REFUSED_CODE;
-            "an exported surface of {desc:?}: metal2vulkan-runtime makes none ({why}); its planes \
-             stay in images of their own, and the host's video lands its pictures another way \
-             ({SURFACE_REFUSED_CODE}), counted from here"
-        );
-    }
+    log::warn!(
+        target: TARGET,
+        kind:% = why;
+        "an exported surface of {desc:?}: metal2vulkan-runtime makes none ({why}); its planes \
+         stay in images of their own, and the host's video lands its pictures another way \
+         ({SURFACE_REFUSED_CODE}), counted from here"
+    );
+}
+
+/// Counts rt's refusal `error` of the surface `desc` as [`refused`] does, the error said with its
+/// class first, which is then its line's kind ([`classed`]): two errors of one class that differ
+/// by a value are one kind.
+fn refused_by_rt(desc: &SurfaceDesc<'_>, error: &rt::Error) {
+    refused(desc, &classed(error));
+}
+
+/// Counts the surface `desc` rt made in the copy form for `reason` ([`SURFACES_COPIED_CODE`]);
+/// the first of each reason writes its line, the rest at debug (docs/conventions.md).
+fn copied(desc: &SurfaceDesc<'_>, reason: rt::SurfaceCopy) {
+    crate::answer::count_kind(SURFACES_COPIED_CODE);
+    log::warn!(
+        target: TARGET,
+        kind:? = reason;
+        "an exported surface of {desc:?}: metal2vulkan-runtime made it in the copy form \
+         ({reason:?}), its planes copied into and back ({SURFACES_COPIED_CODE}), counted from here"
+    );
 }
 
 /// The exported surface `desc` names on `device` (the module's docs); `None` where rt makes none,
-/// counted, or a plane's texture is not one rt takes.
+/// counted, or a plane's texture is not one rt takes. Recorded as the module's docs say ("Its
+/// records"): the make, then each plane's texture.
 pub(super) fn exported_surface(
     device: &RtObj<RtDevice>,
     desc: &SurfaceDesc<'_>,
 ) -> Option<ExportedSurface<RtPlatform>> {
+    let recorded_call = crate::recorder::rec_call!(
+        crate::recorder::NEW_EXPORTED_SURFACE,
+        device,
+        desc.handle,
+        desc.pitch_multiple,
+        desc.start_multiple,
+        desc.planes
+    );
+    let recorded_answer = crate::recorder::run(|| surface_memory(device, desc));
+    crate::recorder::rec_done!(recorded_call, recorded_answer);
+    let memory = recorded_answer?;
     let sel = "newExportedSurface (a plane)";
-    let mut textures = Vec::with_capacity(desc.planes.len());
+    let planes = (memory.surface.planes().iter().enumerate())
+        .map(|(at, plane)| {
+            let texture = plane_texture(desc, at)?;
+            texture::exported_plane(device, &memory, at.to_u64(), sel, &texture, plane.clone())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(ExportedSurface {
+        planes,
+        memory: Arc::new(memory),
+    })
+}
+
+/// rt's surface of `desc` on `device`, as its memory: `None` where rt makes none, counted.
+fn surface_memory(
+    device: &RtObj<RtDevice>,
+    desc: &SurfaceDesc<'_>,
+) -> Option<RtObj<RtSurfaceMemory>> {
     let mut specs = Vec::with_capacity(desc.planes.len());
     for (at, plane) in desc.planes.iter().enumerate() {
         let Some(texture) = plane_texture(desc, at) else {
@@ -148,7 +197,6 @@ pub(super) fn exported_surface(
             index: None,
             rows_below: plane.rows_below,
         });
-        textures.push(texture);
     }
     let spec = rt::SurfaceSpec {
         handle: rt_handle(desc.handle),
@@ -159,7 +207,7 @@ pub(super) fn exported_surface(
     let (surface, export) = match device.rt().new_exported_surface(&spec) {
         Ok(made) => made,
         Err(error) => {
-            refused(desc, &error);
+            refused_by_rt(desc, &error);
             return None;
         }
     };
@@ -169,63 +217,63 @@ pub(super) fn exported_surface(
             true
         }
         rt::SurfaceForm::Copy(reason) => {
-            crate::answer::count_kind(SURFACES_COPIED_CODE);
-            if !COPIED_SAID.swap(true, Ordering::Relaxed) {
-                log::warn!(
-                    target: TARGET,
-                    kind:% = SURFACES_COPIED_CODE;
-                    "an exported surface of {desc:?}: metal2vulkan-runtime made it in the copy \
-                     form ({reason:?}), its planes copied into and back ({SURFACES_COPIED_CODE}), \
-                     counted from here"
-                );
-            }
+            copied(desc, reason);
             false
         }
     };
-    let planes = (surface.planes().iter().zip(&textures))
-        .map(|(plane, texture)| texture::surface_plane(device, sel, texture, plane.clone()))
-        .collect::<Option<Vec<_>>>()?;
     let layout = (export.planes.iter())
         .map(|p| SurfacePlaneLayout {
             offset: p.offset,
             row_pitch: p.row_pitch,
         })
         .collect();
-    let memory = RtSurfaceMemory {
+    Some(RtObj::new(RtSurfaceMemory {
         surface,
         fd: export.export.handle,
         handle: desc.handle,
         size: export.export.size,
         in_place,
         layout,
-    };
-    Some(ExportedSurface {
-        planes,
-        memory: Arc::new(memory),
-    })
+    }))
 }
 
-impl SurfaceMemory for RtSurfaceMemory {
+impl SurfaceMemory for RtObj<RtSurfaceMemory> {
     /// The memory, once its planes are the other API's to write: rt's surface make leaves the
     /// planes' move out of the undefined layout to its next submission, which may discard what
     /// the memory holds, so the other API takes the memory only after that move
-    /// (`Surface::wait_until_ready`, at once for the copy form).
+    /// (`Surface::wait_until_ready`, at once for the copy form). Recorded as the surface's
+    /// [`EXPORT_SURFACE`](crate::recorder::EXPORT_SURFACE).
     fn export(&self) -> Result<ExportedMemory, String> {
-        (self.surface.wait_until_ready())
-            .map_err(|error| format!("the surface's ready wait: {error}"))?;
-        let fd =
-            (self.fd.try_clone()).map_err(|error| format!("a new fd of the surface: {error}"))?;
-        Ok(ExportedMemory {
-            fd,
-            allocation_size: self.size,
-            offset: 0,
-            length: self.size,
-            dedicated: !(self.in_place && self.handle == SurfaceHandle::OpaqueFd),
-        })
+        let recorded_call = crate::recorder::rec_call!(crate::recorder::EXPORT_SURFACE, self);
+        let recorded_answer = crate::recorder::run(|| -> Result<ExportedMemory, String> {
+            (self.surface.wait_until_ready())
+                .map_err(|error| format!("the surface's ready wait: {}", classed(&error)))?;
+            let fd = (self.fd.try_clone())
+                .map_err(|error| format!("a new fd of the surface: {error}"))?;
+            Ok(ExportedMemory {
+                fd,
+                allocation_size: self.size,
+                offset: 0,
+                length: self.size,
+                dedicated: !(self.in_place && self.handle == SurfaceHandle::OpaqueFd),
+            })
+        });
+        crate::recorder::rec_done!(recorded_call, recorded_answer);
+        recorded_answer
     }
 
+    /// rt's acquire of the planes (the module's docs, "The acquire"). Recorded as the surface's
+    /// [`SURFACE_WRITES_DONE`](crate::recorder::SURFACE_WRITES_DONE), with no bytes of the
+    /// picture.
     fn external_writes_done(&self) -> Result<(), String> {
-        (self.surface.external_writes_done()).map_err(|error| error.to_string())
+        let no_bytes: Option<&[u8]> = None;
+        let recorded_call =
+            crate::recorder::rec_call!(crate::recorder::SURFACE_WRITES_DONE, self, no_bytes);
+        let recorded_answer = crate::recorder::run(|| -> Result<(), String> {
+            (self.surface.external_writes_done()).map_err(|error| error.to_string())
+        });
+        crate::recorder::rec_done!(recorded_call, recorded_answer);
+        recorded_answer
     }
 
     fn handle(&self) -> SurfaceHandle {
@@ -253,6 +301,80 @@ mod tests {
         (crate::answer::degradation_counts().into_iter())
             .find(|(c, _)| c == code)
             .map_or(0, |(_, n)| n)
+    }
+
+    /// Each refused surface and each made in the copy form is counted by its code, and the first
+    /// of each kind of rt's why, or of each reason, is logged at WARN, the rest at debug
+    /// (docs/conventions.md): two whys of two kinds twice each, and two reasons twice each, make
+    /// two lines of each.
+    #[test]
+    fn each_refusal_and_copy_form_is_counted_and_logged_once_a_kind() {
+        use crate::core::logging;
+        use crate::core::sync::Mutex;
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        assert!(logging::set_hook(
+            log::LevelFilter::Warn,
+            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+        ));
+        let before = [SURFACE_REFUSED_CODE, SURFACES_COPIED_CODE].map(counted);
+        let desc = SurfaceDesc {
+            handle: SurfaceHandle::DmaBuf,
+            pitch_multiple: 1,
+            start_multiple: 1,
+            planes: &[],
+        };
+        for _ in 0..2 {
+            refused(&desc, &"no memory type holds the planes");
+            refused(&desc, &"the device answers no dma-buf export");
+            copied(&desc, rt::SurfaceCopy::NoModifier);
+            copied(&desc, rt::SurfaceCopy::MemoryType);
+        }
+        logging::clear_hook();
+        let after = [SURFACE_REFUSED_CODE, SURFACES_COPIED_CODE].map(counted);
+        assert_eq!([after[0] - before[0], after[1] - before[1]], [4, 4]);
+        let lines = lines.lock().clone();
+        let said = |what: &str| (lines.iter()).filter(|line| line.contains(what)).count();
+        let refusals = said("metal2vulkan-runtime makes none (");
+        let copies = said("metal2vulkan-runtime made it in the copy form (");
+        assert_eq!((refusals, copies), (2, 2), "{lines:?}");
+    }
+
+    /// rt's refusals of one class that differ by a value, a pixel format, are one kind: the
+    /// first logged at WARN, the next at debug, both counted
+    #[test]
+    fn rt_s_refusals_of_one_class_are_one_kind() {
+        use crate::core::logging;
+        use crate::core::sync::Mutex;
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        assert!(logging::set_hook(
+            log::LevelFilter::Warn,
+            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+        ));
+        let before = counted(SURFACE_REFUSED_CODE);
+        let desc = SurfaceDesc {
+            handle: SurfaceHandle::DmaBuf,
+            pitch_multiple: 1,
+            start_multiple: 1,
+            planes: &[],
+        };
+        let format = |pixel_format| rt::Error::Unsupported(rt::Gap::TextureFormat { pixel_format });
+        refused_by_rt(&desc, &format(rt::PixelFormat::BGRA8Unorm));
+        refused_by_rt(&desc, &format(rt::PixelFormat::Depth32Float));
+        logging::clear_hook();
+        assert_eq!(counted(SURFACE_REFUSED_CODE) - before, 2);
+        let lines = lines.lock().clone();
+        let said: Vec<_> = (lines.iter())
+            .filter(|line| line.contains("metal2vulkan-runtime makes none ("))
+            .collect();
+        assert_eq!(said.len(), 1, "{lines:?}");
+        assert!(
+            said[0].contains("(TextureFormat; no texture of BGRA8Unorm "),
+            "{said:?}"
+        );
     }
 
     /// A 4:2:0 picture's two planes of `formats` (luma's, then chroma's at half its size each

@@ -48,6 +48,8 @@ pub struct DeviceSnapshot {
     pub status: u32,
     /// Negotiated `DRIVER_FEATURES` bitmask.
     pub driver_features: u64,
+    /// Negotiated `DRIVER_FEATURES_EXT` bitmask.
+    pub driver_features_ext: u32,
     /// Control submission ring `control_done` count.
     pub control_done: u64,
     /// Control submission ring consumer byte count.
@@ -68,9 +70,15 @@ pub struct DeviceSnapshot {
     pub queues: Vec<QueueSnapshot>,
 }
 
-fn put_u8(o: &mut Vec<u8>, v: u8) { o.push(v); }
-fn put_u32(o: &mut Vec<u8>, v: u32) { o.extend_from_slice(&v.to_le_bytes()); }
-fn put_u64(o: &mut Vec<u8>, v: u64) { o.extend_from_slice(&v.to_le_bytes()); }
+fn put_u8(o: &mut Vec<u8>, v: u8) {
+    o.push(v);
+}
+fn put_u32(o: &mut Vec<u8>, v: u32) {
+    o.extend_from_slice(&v.to_le_bytes());
+}
+fn put_u64(o: &mut Vec<u8>, v: u64) {
+    o.extend_from_slice(&v.to_le_bytes());
+}
 fn put_bytes(o: &mut Vec<u8>, b: &[u8]) {
     put_u64(o, b.len() as u64);
     o.extend_from_slice(b);
@@ -82,20 +90,26 @@ fn get_u8(i: &mut &[u8]) -> Option<u8> {
     Some(b)
 }
 fn get_u32(i: &mut &[u8]) -> Option<u32> {
-    if i.len() < 4 { return None; }
+    if i.len() < 4 {
+        return None;
+    }
     let (a, rest) = i.split_at(4);
     *i = rest;
     Some(u32::from_le_bytes(a.try_into().ok()?))
 }
 fn get_u64(i: &mut &[u8]) -> Option<u64> {
-    if i.len() < 8 { return None; }
+    if i.len() < 8 {
+        return None;
+    }
     let (a, rest) = i.split_at(8);
     *i = rest;
     Some(u64::from_le_bytes(a.try_into().ok()?))
 }
 fn get_bytes(i: &mut &[u8]) -> Option<Vec<u8>> {
     let n = usize::try_from(get_u64(i)?).ok()?;
-    if i.len() < n { return None; }
+    if i.len() < n {
+        return None;
+    }
     let (a, rest) = i.split_at(n);
     *i = rest;
     Some(a.to_vec())
@@ -124,9 +138,10 @@ fn read_vec<T>(
 impl DeviceSnapshot {
     /// Encodes this device snapshot into `out`.
     pub fn encode(&self, o: &mut Vec<u8>) {
-        put_u32(o, 1);
+        put_u32(o, 2);
         put_u32(o, self.status);
         put_u64(o, self.driver_features);
+        put_u32(o, self.driver_features_ext);
         put_u64(o, self.control_done);
         put_u64(o, self.control_submit_count);
         put_u8(o, u8::from(self.control_submit_broken));
@@ -134,15 +149,19 @@ impl DeviceSnapshot {
         put_u64(o, self.vt_ring_count);
 
         put_u32(o, self.pages.len() as u32);
-        for &p in &self.pages { put_u32(o, p); }
+        for &p in &self.pages {
+            put_u32(o, p);
+        }
 
         put_u32(o, self.displays.len() as u32);
         for d in &self.displays {
             match d.scanout {
                 Some(s) => {
                     put_u8(o, 1);
-                    put_u32(o, s.width); put_u32(o, s.height);
-                    put_u32(o, s.stride); put_u64(o, s.offset);
+                    put_u32(o, s.width);
+                    put_u32(o, s.height);
+                    put_u32(o, s.stride);
+                    put_u64(o, s.offset);
                 }
                 None => put_u8(o, 0),
             }
@@ -152,8 +171,10 @@ impl DeviceSnapshot {
             match d.told {
                 Some(m) => {
                     put_u8(o, 1);
-                    put_u32(o, m.width); put_u32(o, m.height);
-                    put_u32(o, m.refresh_mhz); put_u32(o, m.scale_120ths);
+                    put_u32(o, m.width);
+                    put_u32(o, m.height);
+                    put_u32(o, m.refresh_mhz);
+                    put_u32(o, m.scale_120ths);
                 }
                 None => put_u8(o, 0),
             }
@@ -161,8 +182,10 @@ impl DeviceSnapshot {
             match &d.cursor_image {
                 Some(c) => {
                     put_u8(o, 1);
-                    put_u32(o, c.width); put_u32(o, c.height);
-                    put_u32(o, c.hot_spot.0); put_u32(o, c.hot_spot.1);
+                    put_u32(o, c.width);
+                    put_u32(o, c.height);
+                    put_u32(o, c.hot_spot.0);
+                    put_u32(o, c.hot_spot.1);
                     put_bytes(o, &c.rgba);
                 }
                 None => put_u8(o, 0),
@@ -171,10 +194,13 @@ impl DeviceSnapshot {
 
         put_u32(o, self.region_blocks.len() as u32);
         for b in &self.region_blocks {
-            put_u64(o, b.offset); put_u64(o, b.size);
+            put_u64(o, b.offset);
+            put_u64(o, b.size);
             put_u8(o, u8::from(b.shared));
             put_u32(o, b.holders.len() as u32);
-            for &h in &b.holders { put_u32(o, h); }
+            for &h in &b.holders {
+                put_u32(o, h);
+            }
         }
 
         put_u32(o, self.queues.len() as u32);
@@ -191,9 +217,13 @@ impl DeviceSnapshot {
 
     /// Decodes a device snapshot from `i`.
     pub fn decode(i: &mut &[u8]) -> Option<Self> {
-        if get_u32(i)? != 1 { return None; }
+        let version = get_u32(i)?;
+        if !matches!(version, 1 | 2) {
+            return None;
+        }
         let status = get_u32(i)?;
         let driver_features = get_u64(i)?;
+        let driver_features_ext = if version == 2 { get_u32(i)? } else { 0 };
         let control_done = get_u64(i)?;
         let control_submit_count = get_u64(i)?;
         let control_submit_broken = get_u8(i)? != 0;
@@ -204,35 +234,59 @@ impl DeviceSnapshot {
         let displays = read_vec(i, 14, |i| {
             let scanout = if get_u8(i)? != 0 {
                 Some(Scanout {
-                    width: get_u32(i)?, height: get_u32(i)?,
-                    stride: get_u32(i)?, offset: get_u64(i)?,
+                    width: get_u32(i)?,
+                    height: get_u32(i)?,
+                    stride: get_u32(i)?,
+                    offset: get_u64(i)?,
                 })
-            } else { None };
+            } else {
+                None
+            };
             let vblank = get_u8(i)? != 0;
             let asleep = get_u8(i)? != 0;
             let refreshes = get_u64(i)?;
             let told = if get_u8(i)? != 0 {
                 Some(Mode {
-                    width: get_u32(i)?, height: get_u32(i)?,
-                    refresh_mhz: get_u32(i)?, scale_120ths: get_u32(i)?,
+                    width: get_u32(i)?,
+                    height: get_u32(i)?,
+                    refresh_mhz: get_u32(i)?,
+                    scale_120ths: get_u32(i)?,
                 })
-            } else { None };
+            } else {
+                None
+            };
             let changed = get_u8(i)? != 0;
             let cursor_image = if get_u8(i)? != 0 {
                 Some(CursorImage {
-                    width: get_u32(i)?, height: get_u32(i)?,
+                    width: get_u32(i)?,
+                    height: get_u32(i)?,
                     hot_spot: (get_u32(i)?, get_u32(i)?),
                     rgba: get_bytes(i)?,
                 })
-            } else { None };
-            Some(DisplaySnapshot { scanout, vblank, asleep, refreshes, told, changed, cursor_image })
+            } else {
+                None
+            };
+            Some(DisplaySnapshot {
+                scanout,
+                vblank,
+                asleep,
+                refreshes,
+                told,
+                changed,
+                cursor_image,
+            })
         })?;
         let region_blocks = read_vec(i, 21, |i| {
             let offset = get_u64(i)?;
             let size = get_u64(i)?;
             let shared = get_u8(i)? != 0;
             let holders = read_vec(i, 4, get_u32)?;
-            Some(RegionBlockSnapshot { offset, size, holders, shared })
+            Some(RegionBlockSnapshot {
+                offset,
+                size,
+                holders,
+                shared,
+            })
         })?;
         let queues = read_vec(i, 45, |i| {
             Some(QueueSnapshot {
@@ -247,10 +301,18 @@ impl DeviceSnapshot {
         })?;
 
         Some(DeviceSnapshot {
-            status, driver_features, control_done,
-            control_submit_count, control_submit_broken,
-            control_completion_count, vt_ring_count,
-            pages, displays, region_blocks, queues,
+            status,
+            driver_features,
+            driver_features_ext,
+            control_done,
+            control_submit_count,
+            control_submit_broken,
+            control_completion_count,
+            vt_ring_count,
+            pages,
+            displays,
+            region_blocks,
+            queues,
         })
     }
 }
@@ -261,11 +323,12 @@ mod tests {
 
     #[test]
     fn decode_rejects_oversized_counts_without_allocating() {
-        // Minimal valid header (version=1 + fixed scalar fields = 49 bytes).
+        // The fixed fields in version 2 occupy 53 bytes.
         let mut base = Vec::new();
         let empty = DeviceSnapshot {
             status: 1,
             driver_features: 2,
+            driver_features_ext: 1,
             control_done: 3,
             control_submit_count: 4,
             control_submit_broken: false,
@@ -278,16 +341,27 @@ mod tests {
         };
         empty.encode(&mut base);
         let mut s = base.as_slice();
-        assert_eq!(DeviceSnapshot::decode(&mut s), Some(empty));
+        assert_eq!(DeviceSnapshot::decode(&mut s), Some(empty.clone()));
         assert!(s.is_empty());
 
+        let mut legacy = base.clone();
+        legacy[..4].copy_from_slice(&1u32.to_le_bytes());
+        legacy.drain(16..20);
+        let mut legacy = legacy.as_slice();
+        let mut legacy_device = empty;
+        legacy_device.driver_features_ext = 0;
+        assert_eq!(DeviceSnapshot::decode(&mut legacy), Some(legacy_device));
+        assert!(legacy.is_empty());
+
         // Overwrite each of the 4 top-level collection counts with u32::MAX.
-        // Header length before pages count: 4 + 4 + 8 + 8 + 8 + 1 + 8 + 8 = 49.
-        for offset in [49usize, 53, 57, 61] {
+        for offset in [53usize, 57, 61, 65] {
             let mut bad = base.clone();
             bad[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             let mut sl = bad.as_slice();
-            assert!(DeviceSnapshot::decode(&mut sl).is_none(), "offset {offset} must fail");
+            assert!(
+                DeviceSnapshot::decode(&mut sl).is_none(),
+                "offset {offset} must fail"
+            );
         }
     }
 }

@@ -36,9 +36,12 @@ GPU the wrong pages of the guest's memory, which can overwrite it. `reims-ctl` w
 an older kernel, and `reims-ctl doctor` shows the kernel it found.
 
 arm64 macOS 14 to 27 runs on QEMU too, with Ambrosia, our own arm64 firmware, and the same virtual
-GPU. On an Apple silicon Mac it runs under HVF, macOS's hypervisor, and on arm64 Linux under KVM.
-An x86-64 Linux host runs arm64 VMs as well, with QEMU emulating the CPU (TCG), which is much
-slower; we've checked macOS 14, 15 and 26 that way. `reims-ctl` makes an arm64 VM by restoring
+GPU. On an Apple silicon Mac it runs under HVF, macOS's hypervisor, and on arm64 Linux under KVM. An
+x86-64 Linux host runs arm64 VMs as well, with QEMU emulating the CPU (TCG), which is much slower;
+we've checked macOS 14, 15 and 26 that way. An x86-64 Windows PC runs them emulated the same way,
+also much slower. On Windows we have only a contributor's report so far: macOS 27.2.1 restored and
+booted to its desktop on Windows 11, on a laptop with a 12th-generation Intel Core i7 and an RTX
+3060 Laptop GPU; we haven't run one there ourselves yet. `reims-ctl` makes an arm64 VM by restoring
 macOS from an IPSW, Apple's restore image, onto a new disk, and boots it with Ambrosia, which adds
 our drivers to the guest as it starts. [docs/qemu.md](docs/qemu.md), "arm64 guests", has the
 details.
@@ -62,7 +65,10 @@ on Mesa's KosmicKrisp, from Homebrew's `mesa`) and QEMU on it, installs QEMU int
 release, which `reims-ctl` checks against the hash it pins. `vendor/qemu` is
 fetched from its public repository (`steelbrain/qemu-reims-vgpu`), at the commit this checkout
 pins, and Cargo fetches metal2vulkan from its public repository, at the commit the workspace's
-`Cargo.toml` names. `reims-ctl doctor` checks the host and the install.
+`Cargo.toml` names. On Linux it also writes `~/.local/share/applications/reims-vgpu.desktop`, a
+hidden app entry for the VMs' windows, so GNOME can remember your answer when it asks whether a
+window may take its shortcuts; it leaves alone a file there it didn't write.
+`reims-ctl doctor` checks the host and the install.
 
 On Windows, open PowerShell and run:
 
@@ -78,7 +84,8 @@ restart once before your first VM), clones the repository into your user folder 
 clang, with the Rust toolchain that goes with it: it installs Rust if you don't have it, and adds
 that toolchain beside yours if your Rust is set up for Visual Studio, so you don't need Visual
 Studio. It installs `reims-ctl` into `%USERPROFILE%\.cargo\bin`. On an Intel Core i7-8700B a
-first install took about 20 minutes, and running it again about a minute. From a clone,
+first install took about 20 minutes, and running it again about a minute, measured before the
+install also built QEMU for arm64 VMs and `reims-restore`. From a clone,
 `powershell -ExecutionPolicy Bypass -File scripts\install.ps1` does the same. Windows support is
 newer than Linux's. The guest's H.264 and HEVC video decodes on your GPU there through Mesa's VA-API
 driver for Direct3D 12, which the install adds from MSYS2. Encoding doesn't use your GPU on Windows
@@ -130,7 +137,7 @@ yet, whichever GPU you have, so the guest encodes video in software there.
    `--installer` takes an installer of your own.
 
    An arm64 VM comes from an IPSW instead. On a Mac or arm64 Linux that's what `create` makes; on
-   x86-64 Linux, `--ipsw` asks for one:
+   x86-64 Linux and Windows, `--ipsw` asks for one:
 
    ```sh
    reims-ctl create mac --ipsw latest --start   # downloads the current macOS's IPSW, about 25 GB
@@ -139,19 +146,22 @@ yet, whichever GPU you have, so the guest encodes video in software there.
 
    Apple offers only the current macOS to download, so an older one needs an IPSW you have. The
    download is kept for your next VM. The VM's first boot makes macOS's Data volume and then
-   resets the VM, which won't start again until you finish it: stop it, run
-   `reims-restore finish-eacs` with the VM's folder, and the next start goes to Setup Assistant.
+   resets the VM, which won't start again until you finish it: stop it and run
+   `reims-restore finish-eacs` with the VM's folder. If it says the VM needs one more first boot,
+   start it, and after that boot stop it and finish again. Once it finishes, the next start goes
+   to Setup Assistant.
 
 ### Day to day
 
 `reims-ctl` with no command opens its interactive interface: create a VM, start it (each of its
 displays opens in a window), stop it (the guest shuts down, or is powered off after a timeout),
-edit its CPUs, memory, displays (up to four), resolution, borderless windows, input capture,
-GPU, audio and logs, change its installer, print the exact QEMU command it runs, and zip its
-logs with the host's details into Downloads for a bug report.
+edit its CPUs, memory, displays (up to four), resolution, borderless windows, GPU, audio and
+logs, change its installer, print the exact QEMU command it runs, and zip its logs with the
+host's details into Downloads for a bug report.
 
 ```sh
 reims-ctl list                  # the VMs and whether they run
+reims-ctl resume mac            # free space first: a VM pauses when this host's disk fills up
 reims-ctl set mac --memory 12G --resolution 1920x1080   # applies at the next start
 reims-ctl command mac           # the QEMU command it runs, as a shell script
 reims-ctl report mac            # logs, settings, the host's details and its vulkaninfo, zipped, for a bug report
@@ -162,31 +172,32 @@ reims-ctl update --channel development   # switch to the development branch firs
 `reims-ctl help` lists every command; every option takes `--name value` or `--name=value`. A running
 VM keeps the QEMU it started with across an update.
 
-### The window takes your keyboard shortcuts and your mouse
+### The window takes your keyboard shortcuts
 
-Each of the guest's displays opens in a window the library owns (`crates/reims-vgpu-window`). **Click into the
-guest's picture to capture the keyboard and the mouse:** shortcuts and system keys then go to the
-guest instead of the host, and the pointer stays inside the picture until you release it, so you
-can throw it at the guest's corners and edges without landing on another window. Keys reach the
-guest by position, so the guest's own layout applies, and the Super key (the Windows key on Windows)
-is the guest's ⌘. While captured, the window grabs the whole keyboard (SDL3's window, on Wayland or
-X11), so the compositor's shortcuts, Super and Alt+Tab among them, reach the guest; on Windows, the
-Windows key and Alt+Tab do too. **Ctrl+Alt+Super** together (**Ctrl+Alt+Win** on Windows) releases
-it.
+Each of the guest's displays opens in a window the library owns (`crates/reims-vgpu-window`).
+While the window has the keyboard, your shortcuts go to the guest instead of the host. On Linux
+the window grabs the whole keyboard (SDL3's window, on Wayland or X11), so the compositor's
+shortcuts, Super and Alt+Tab among them, reach the guest; on Windows the Windows key, Alt+Tab and
+Alt+F4 do too. Keys reach the guest by position, so the guest's own layout applies, and the Super
+key (the Windows key on Windows) is the guest's ⌘. There's nothing to click first, and the mouse
+is never held: it moves in and out of the window freely, the window resizes as any other does,
+and a click on another window or the taskbar takes you out. **Ctrl+Alt+Super** together
+(**Ctrl+Alt+Win** on Windows) gives the host its shortcuts back until you next switch to the
+window; the title names those keys while the window holds the keyboard.
 
-The title says when input is captured and how to release it. Losing focus releases capture too,
-and gives the host back its system keys and its pointer. Losing focus, releasing capture or closing the window sends a key-up for every key
-still down, so nothing sticks. Closing a window first asks "Turn off the VM?": Turn Off powers the
-VM off at once, as if its power were cut, and Cancel keeps it running.
+On a Mac, every ⌘ shortcut goes to the guest while its window is in front, ⌘Q among them, so quit
+the VM from the menu or by closing its window. Some keys never reach the guest, because the system
+keeps them before any app sees them: Ctrl+Alt+Del and Win+L on Windows, and on a Mac ⌘Space, ⌘Tab,
+Mission Control and the screenshot keys.
 
-If you'd rather the window never capture anything, turn off **Capture input** in the VM's
-settings (`e` in `reims-ctl`, or `reims-ctl set <vm> --capture false`; it applies at the VM's
-next start). The title then ends "— input capture off". Clicks and keys still reach the guest
-while its window is in front, but nothing is grabbed or held: the pointer moves out of the window
-freely, and the host keeps its own shortcuts, such as Alt+Tab or ⌘Tab. On a Mac, other ⌘
-shortcuts go to the guest, ⌘Q among them, so quit the VM from the menu or by closing its window.
-A game that steers by the mouse's motion gets the plain pointer, which stops at the edge of the
-guest's picture.
+When a game hides the guest's cursor to steer by the mouse, the window holds the pointer still
+and hands the guest the mouse's motion, while the window has the keyboard and the pointer is over
+the picture. The title then names the keys that let the pointer go: Ctrl+Alt+Super, Ctrl+Alt+Win
+on Windows, ⌃⌥⌘ on a Mac.
+
+Losing focus, those keys or closing the window sends a key-up for every key still down, so
+nothing sticks. Closing a window first asks "Turn off the VM?": Turn Off powers the VM off at
+once, as if its power were cut, and Cancel keeps it running.
 
 Fn/Globe does not reach the guest (QEMU's USB keyboard cannot carry it), and there is no HDR output.
 [`crates/reims-vgpu-window/features.md`](crates/reims-vgpu-window/features.md) lists everything the
@@ -200,13 +211,16 @@ reads them once per process, and an unset or unparsable value is the default.
 | Variable | Effect |
 |---|---|
 | `REIMS_VGPU_LOG=info` | the library's log lines to stderr, filtered by a level and `target=level` pairs (`warn,reims_vgpu_graphics=debug`); unset, nowhere. `reims-ctl set <vm> --log-level` sets it |
-| `REIMS_VGPU_WINDOW=0` | QEMU stays headless under `-display none` (QEMU reads it, not the library) |
+| `REIMS_VGPU_WINDOW=0` | QEMU stays headless under `-display none` (QEMU reads it, not the library). `reims-ctl start <vm> --headless` starts a VM so for that start alone, and `reims-ctl view <vm>` shows its screen |
 | `REIMS_VGPU_WINDOW_BORDERLESS=1` | a borderless window that fills its screen |
 | `REIMS_VGPU_STRICT=1` | end the process when the host runs out of memory, instead of answering the guest the way Metal does then |
 
-The window opens at the size of QEMU's `reims-graphics-pci` property `resolution=` (1920x1080 by
-default), which `reims-ctl`'s resolution setting sets, and the guest follows the window as you
-resize it. [docs/api.md](docs/api.md) section 2 lists every setting and variable.
+Each window opens at its size of QEMU's `reims-graphics-pci` property `resolution=` (1920x1080 by
+default), which `reims-ctl`'s resolution setting sets: one size for every display, or one for each
+display, comma-separated, so `reims-ctl set mac --resolution 2560x1440,1920x1080` gives a VM's two
+displays a size each. The guest follows each window as you resize it. The guest's Displays settings also list a few smaller sizes of the window's shape: pick
+one and the window keeps its size, showing the guest's picture scaled up to fill it.
+[docs/api.md](docs/api.md) section 2 lists every setting and variable.
 
 ## What's here
 
@@ -237,7 +251,7 @@ library, which runs it on Vulkan through [`metal2vulkan`](https://github.com/ste
 and draws the guest's display into a window of its own. On a Mac the library runs on Vulkan too,
 on Mesa's KosmicKrisp driver rather than on Metal, and the guest's side is built there. x86-64 VMs
 run on Linux and Windows hosts, and arm64 VMs under HVF on Apple silicon Macs, under KVM on arm64
-Linux and under TCG on x86-64 Linux ([docs/qemu.md](docs/qemu.md), "arm64 guests").
+Linux and under TCG on x86-64 Linux and Windows ([docs/qemu.md](docs/qemu.md), "arm64 guests").
 
 The library's C API (`crates/reims-vgpu-c/include/reims_vgpu.h`, specified in
 [docs/api.md](docs/api.md)) is its interface to QEMU: `cargo xtask dist` writes the library, the
@@ -251,7 +265,9 @@ it needs itself; working on the code needs the following.
   TCG; on arm64, arm64 VMs under KVM; VMs on our GPU need Linux 7.2 or later), and an Apple silicon Mac for the metallibs and the guest's
   kexts, where arm64 VMs run under HVF. Every Rust binary built on the Mac is arm64
   (`aarch64-apple-darwin`): rustc's arm64e target has no pointer authentication, and its binaries
-  crash before `main` (`rust-toolchain.toml`).
+  crash before `main` (`rust-toolchain.toml`). An x86-64 Windows PC runs x86-64 VMs under WHPX
+  and arm64 VMs under TCG, with the library and QEMU built in MSYS2's CLANG64 shell
+  (`scripts/install.ps1`).
 - The toolchain `rust-toolchain.toml` pins: nightly-2026-11-03 with rustfmt and clippy, for rustc's
   parallel front end (`-Zthreads`, in `.cargo/config.toml`). rustup installs it on first use.
 - `cargo-nextest`, which runs the tests in `cargo xtask check`

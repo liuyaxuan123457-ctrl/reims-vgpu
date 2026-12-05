@@ -7,8 +7,10 @@
     "win10-compat",
     "win10-startup-ipis",
     "win32-coroutine-fiber",
+    "win32-native-aio",
     "win32-unicode-input",
     "window-file-drop",
+    "window-release-shortcut",
     "window-text-drop"
   ]
 }

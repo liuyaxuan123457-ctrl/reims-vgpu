@@ -83,9 +83,50 @@
 //! The form is made only where both Direct3D 11 devices answer `ExtendedResourceSharing`
 //! (`D3D11_FEATURE_D3D11_OPTIONS`), which sharing the targets' formats needs, and where the
 //! draws' device opens the shared fence and its context signals it (`ID3D11Device5`,
-//! `ID3D11DeviceContext4`); elsewhere [`PlaneDraw::new`] says why not, and the caller copies by
-//! the CPU. A signal refused at a draw fails the draw, whose picture the caller copies by the
-//! CPU too.
+//! `ID3D11DeviceContext4`), and makes the event query a draw whose signal is refused waits on
+//! (below); elsewhere [`PlaneDraw::new`] says why not, and the caller copies by the CPU.
+//!
+//! **When a wait fails.** A draw's work, once submitted, runs on the GPU for as long as it takes,
+//! and nothing may write or read its targets until it is done: where a draw fails
+//! ([`DrawError::Failed`]), its caller clears the targets to the zeros they owe and lands the
+//! picture there by the CPU's copy (reims-vgpu's `graphics::drawn`). So a draw fails only where
+//! nothing it submitted may still write them. Its wait is bounded by the due its caller gives:
+//! for a draw of a decode's frame, and a clear after it, the frame's deadline
+//! ([`super::Frame::deadline`]), `DEVICE_WAIT` (5 s), the crate's bound of a frame's work on its
+//! device, from the frame's first wait, which the frame's decode and its sync waited by too, so
+//! that the frame's work, its draw's included, has one deadline; for one that lands no frame,
+//! `DEVICE_WAIT` from its start ([`PlaneDraw::due_from_now`]). The due is on the clock of the
+//! runtime the draws were made with, the frame's display's. Then the wait is bounded by the hold
+//! the caller made the draws with ([`PlaneDraw::new`]; reims-vgpu's `STALL_HOLD`, 10 s): work
+//! the GPU has not finished by the due, its fence or query still answering, stalled, and is
+//! waited for up to the hold more, the first stall of each way of waiting logged, and a wait
+//! answered in the hold says so ([`Waited::held`]), which the caller counts. Past the hold the draw is
+//! [`DrawError::Unwaited`], on which the caller ends the process: the GPU may still write the
+//! targets, from a pool texture that may by then hold another picture, and nothing would tell
+//! when it is done. Such a wait leaves its event open, since the fence may set it yet. The wait
+//! on the fence's event times out at each bound (`WaitForSingleObject`'s timeout, whole
+//! milliseconds rounded up, asked again until the runtime's clock passed the bound). It is three
+//! calls made after the submission, each of which may fail where the host runs short
+//! (`CreateEventW`, `ID3D12Fence::SetEventOnCompletion` and `WaitForSingleObject`). Where one
+//! fails, or the fence answers less than its value once its event is set, the wait polls the
+//! fence's value instead (`GetCompletedValue`), as the crate's waits poll their devices'
+//! (`crate::core::device_wait`), until it reaches the value or answers `UINT64_MAX`, its device
+//! removed, a failure as the wait on the event answers it, or the same bounds pass. A clear of
+//! the zeros targets owe ([`PlaneDraw::zero_owed`]) waits the same way. Each wait that polled
+//! answers [`WaitedOn::Polled`], which the caller counts, and the first failure of each call is
+//! logged (docs/conventions.md, "Each degradation is logged once per boot, then counted").
+//!
+//! A refused signal of the fence (`ID3D11DeviceContext4::Signal`) leaves the draws recorded and
+//! not submitted, where a later flush would submit them with no wait for them, writing targets
+//! whose picture the CPU's copy had landed meanwhile, from a pool texture that may by then hold
+//! another picture. So the draw flushes them all the same, with an end of an event query after
+//! them (`D3D11_QUERY_EVENT`, made with the draws, so that nothing is made of a device short of
+//! memory), and polls the query (`ID3D11DeviceContext::GetData`, under the lock, as each call of
+//! the context is) until the GPU passed its end, under the same bounds: [`WaitedOn::Queried`],
+//! which the caller counts. A query refused too is [`DrawError::Unwaited`] at once, no wait left
+//! to answer, unless the fence answers `UINT64_MAX`, its device removed. One query serves every
+//! draw: an end of it after a later draw's work moves it on, so a wait on it may return after its
+//! own draws, never before them.
 //!
 //! **Measured** (2026-11-19, Intel UHD 630, Mesa 26.2.7's `vaon12`): drawn so and read back by
 //! Vulkan, 600 pictures of 1080p and 4K NV12 and 4K P010 matched `vaGetImage`'s exactly; a draw,
@@ -105,7 +146,10 @@ use std::ffi::{CStr, c_void};
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
+use crate::core::device_wait::{DEVICE_WAIT, poll_until};
+use crate::core::runtime::{MonoTime, Runtime};
 use crate::core::sync::{Condvar, Mutex};
 
 use super::d3d12::{
@@ -165,6 +209,7 @@ const DEVICE_CREATE_SHADER_RESOURCE_VIEW: usize = 7;
 const DEVICE_CREATE_RENDER_TARGET_VIEW: usize = 9;
 const DEVICE_CREATE_VERTEX_SHADER: usize = 12;
 const DEVICE_CREATE_PIXEL_SHADER: usize = 15;
+const DEVICE_CREATE_QUERY: usize = 24;
 const DEVICE_CHECK_FEATURE_SUPPORT: usize = 33;
 const DEVICE1_OPEN_SHARED_RESOURCE_1: usize = 48;
 const DEVICE5_OPEN_SHARED_FENCE: usize = 67;
@@ -177,6 +222,8 @@ const CONTEXT_UNMAP: usize = 15;
 const CONTEXT_PS_SET_CONSTANT_BUFFERS: usize = 16;
 const CONTEXT_IA_SET_INPUT_LAYOUT: usize = 17;
 const CONTEXT_IA_SET_PRIMITIVE_TOPOLOGY: usize = 24;
+const CONTEXT_END: usize = 28;
+const CONTEXT_GET_DATA: usize = 29;
 const CONTEXT_OM_SET_RENDER_TARGETS: usize = 33;
 const CONTEXT_RS_SET_VIEWPORTS: usize = 44;
 const CONTEXT_COPY_RESOURCE: usize = 47;
@@ -203,6 +250,7 @@ const D3D_DRIVER_TYPE_UNKNOWN: u32 = 0;
 const D3D_DRIVER_TYPE_HARDWARE: u32 = 1;
 const D3D11_SDK_VERSION: u32 = 7;
 const D3D11_FEATURE_D3D11_OPTIONS: u32 = 5;
+const D3D11_QUERY_EVENT: u32 = 0;
 const D3D11_BIND_CONSTANT_BUFFER: u32 = 0x4;
 const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8;
 const D3D11_BIND_RENDER_TARGET: u32 = 0x20;
@@ -216,7 +264,9 @@ const D3D12_RESOURCE_STATE_COMMON: u32 = 0;
 const D3D12_COMMAND_LIST_TYPE_DIRECT: u32 = 0;
 const D3D12_FENCE_FLAG_SHARED: u32 = 0x1;
 const GENERIC_ALL: u32 = 0x1000_0000;
-const INFINITE: u32 = u32::MAX;
+/// `WaitForSingleObject`'s answer where its timeout passed with the object unset (winerror.h's
+/// `WAIT_TIMEOUT`, 258).
+const WAIT_TIMEOUT: u32 = 0x102;
 
 /// The vertex shader: one triangle over the viewport, from the vertex's index alone.
 const VERTEX_SHADER: &str = "float4 main(uint id : SV_VertexID) : SV_Position {
@@ -328,6 +378,13 @@ struct Viewport {
     max_depth: f32,
 }
 
+/// `D3D11_QUERY_DESC`.
+#[repr(C)]
+struct QueryDesc {
+    query: u32,
+    misc_flags: u32,
+}
+
 /// `D3D11_RESOURCE_FLAGS`, of a wrapped Direct3D 12 resource.
 #[repr(C)]
 struct ResourceFlags {
@@ -373,6 +430,85 @@ pub struct PlaneDraw {
     flushes: Arc<Flushes>,
     makers: Makers,
     fence: Com,
+    /// What each wait is bounded by (module doc, "When a wait fails").
+    bound: Bound,
+}
+
+/// What a [`PlaneDraw`]'s wait for the GPU is bounded by (module doc, "When a wait fails").
+struct Bound {
+    /// The clock of the runtime the draws were made with.
+    runtime: Arc<dyn Runtime>,
+    /// How long past [`DEVICE_WAIT`] a wait holds for work that stalled, its fence or query
+    /// still answering: the caller's.
+    hold: Duration,
+}
+
+/// Why a [`PlaneDraw`]'s draw or clear did not write its targets ([`PlaneDraw::draw`],
+/// [`PlaneDraw::zero_owed`]).
+#[derive(Debug)]
+pub enum DrawError {
+    /// Nothing of it may still write them: a call failed before it was submitted, or the device
+    /// was removed. The caller may write them.
+    Failed(String),
+    /// It was submitted, and no wait answers when the GPU is done with it (module doc, "When a
+    /// wait fails"): the GPU may still write the targets, so nothing may write or read them. The
+    /// caller ends the process.
+    Unwaited(String),
+}
+
+impl std::fmt::Display for DrawError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(why) | Self::Unwaited(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<String> for DrawError {
+    /// A call that failed before anything was submitted.
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+/// How a [`PlaneDraw`]'s draw or clear waited for the GPU's writes (module doc, "When a wait
+/// fails").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waited {
+    /// What answered that the GPU was done.
+    pub on: WaitedOn,
+    /// Whether it answered only past [`DEVICE_WAIT`], in the draws' hold: the GPU's work
+    /// stalled.
+    pub held: bool,
+}
+
+impl Waited {
+    /// Answered by `on` before [`DEVICE_WAIT`] passed.
+    const fn in_time(on: WaitedOn) -> Waited {
+        Waited { on, held: false }
+    }
+}
+
+/// What answered a [`PlaneDraw`]'s wait that the GPU was done with its draw or clear
+/// ([`Waited`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitedOn {
+    /// On the fence's event, or at once, the fence had passed; or not at all, nothing submitted.
+    Fence,
+    /// By polling the fence's value: a call of the wait on its event failed.
+    Polled,
+    /// By polling the event query ended after the work: the context's signal of the fence was
+    /// refused.
+    Queried,
+}
+
+/// What a flush submitted for its wait to wait on ([`State::flush_and_signal`]).
+enum Submitted {
+    /// The fence's value, which the context signals after the work.
+    Fence(u64),
+    /// The end of the event query after the work, the context's signal of the fence refused:
+    /// why (module doc, "When a wait fails").
+    Query(String),
 }
 
 /// A [`PlaneDraw`]'s objects.
@@ -403,6 +539,9 @@ struct State {
     fence: Com,
     /// The fence's last value signalled.
     value: u64,
+    /// The event query a draw whose signal of the fence was refused waits on (module doc, "When
+    /// a wait fails").
+    query: Com,
     /// The pool textures opened, each kept while it lives, and let go as it goes (module doc).
     opened: Vec<Opened>,
     /// A test's control: the fence signalled on the Direct3D 12 queue ahead of the context's
@@ -628,9 +767,15 @@ impl Target {
 
 impl PlaneDraw {
     /// The draws on the DXGI adapter of `luid`, or on the default adapter for `None`, as
-    /// `super::d3d12::Device::new` takes it, with their pipelines made (module doc); `Err` with
-    /// why where a device answers no `ExtendedResourceSharing` or a call fails.
-    pub fn new(luid: Option<[u8; 8]>) -> Result<PlaneDraw, String> {
+    /// `super::d3d12::Device::new` takes it, with their pipelines made (module doc), whose waits
+    /// are bounded by [`DEVICE_WAIT`] on `runtime`'s clock and then `hold` more where the GPU's
+    /// work stalled (module doc, "When a wait fails"); `Err` with why where a device answers no
+    /// `ExtendedResourceSharing` or a call fails.
+    pub fn new(
+        luid: Option<[u8; 8]>,
+        runtime: Arc<dyn Runtime>,
+        hold: Duration,
+    ) -> Result<PlaneDraw, String> {
         let d3d12 = Device::new(luid)?;
         let queue = direct_queue(&d3d12.device)?;
         let (device, context, on12) = on12_device(&d3d12.device, &queue)?;
@@ -667,6 +812,7 @@ impl PlaneDraw {
         let waits = fence.query(&IID_ID3D12_FENCE, "ID3D12Fence")?;
         let signals = context.query(&IID_ID3D11_DEVICE_CONTEXT4, "ID3D11DeviceContext4")?;
         let signalled = open_fence(&d3d12.device, &fence, &device)?;
+        let query = event_query(&device)?;
         let makers = Makers {
             native: native.query(&IID_ID3D11_DEVICE1, "ID3D11Device1")?,
             device: device.query(&IID_ID3D11_DEVICE1, "ID3D11Device1")?,
@@ -686,18 +832,21 @@ impl PlaneDraw {
             origin,
             fence,
             value: 0,
+            query,
             opened: Vec::new(),
             #[cfg(test)]
             signal_ahead: false,
             #[cfg(test)]
             probe: None,
         };
-        state.make_pipelines()?;
+        let bound = Bound { runtime, hold };
+        state.make_pipelines(&bound)?;
         Ok(PlaneDraw {
             state: Arc::new(Mutex::new(state)),
             flushes: Arc::default(),
             makers,
             fence: waits,
+            bound,
         })
     }
 
@@ -730,17 +879,22 @@ impl PlaneDraw {
     /// even), at the targets' first texel, and half as many chroma samples of each, rounded up,
     /// from half the origin (module doc), cleared to zeros first where they owe zeros and the
     /// extent leaves part of them unwritten ([`PlaneTargets::owe_zeros`]). Returns once the GPU
-    /// wrote them, however long it takes, owing no zeros; `Err` with why where a call failed, or
-    /// the device was removed, owing what they owed.
+    /// wrote them, owing no zeros, with how it waited (module doc, "When a wait fails"); `Err`
+    /// with why where a call failed, or the device was removed, owing what they owed, or where no
+    /// wait answered that the GPU is done by `due`, the picture's frame's deadline
+    /// ([`super::Frame::deadline`]), and the hold past it ([`DrawError`]).
     pub fn draw(
         &self,
         texture: &Arc<SharedTexture>,
         origin: (u32, u32),
         to: &PlaneTargets,
         extent: (u32, u32),
-    ) -> Result<(), String> {
+        due: MonoTime,
+    ) -> Result<Waited, DrawError> {
         if texture.is_10_bit() != to.ten_bit {
-            return Err("a picture of other samples than its targets'".to_owned());
+            return Err("a picture of other samples than its targets'"
+                .to_owned()
+                .into());
         }
         let chroma = (extent.0.div_ceil(2), extent.1.div_ceil(2));
         let [luma_target, chroma_target] = &to.planes;
@@ -749,10 +903,10 @@ impl PlaneDraw {
             || chroma.0 > chroma_target.size.0
             || chroma.1 > chroma_target.size.1
         {
-            return Err(format!(
+            return Err(DrawError::Failed(format!(
                 "a picture's {}x{} past its targets' {}x{}",
                 extent.0, extent.1, to.size.0, to.size.1
-            ));
+            )));
         }
         let mut state = self.state.lock();
         let (at, made) = state.opened(texture, to.ten_bit)?;
@@ -783,7 +937,10 @@ impl PlaneDraw {
         let signalled = state.flush_and_signal();
         drop(state);
         // The wait for the GPU's writes holds no lock (module doc).
-        let drawn = signalled.and_then(|value| wait_for(&self.fence, value));
+        let drawn = match signalled {
+            Ok(submitted) => self.wait(submitted, due),
+            Err(why) => Err(DrawError::Failed(why)),
+        };
         if drawn.is_err() && owed {
             to.owe_zeros();
         }
@@ -791,15 +948,37 @@ impl PlaneDraw {
     }
 
     /// Clears `to` to zeros where it owes them ([`PlaneTargets::owe_zeros`]), and returns once
-    /// the GPU did, however long it takes; nothing where it owes none. It owes none after,
-    /// `Err` with why where a call failed, or the device was removed, included.
-    pub fn zero_owed(&self, to: &PlaneTargets) -> Result<(), String> {
+    /// the GPU did, by `due` and the hold past it, with how it waited, as a draw does
+    /// ([`Self::draw`]); nothing where it owes none. It owes none after, `Err` included.
+    pub fn zero_owed(&self, to: &PlaneTargets, due: MonoTime) -> Result<Waited, DrawError> {
         let mut state = self.state.lock();
         if !to.zeros_owed.swap(false, Ordering::AcqRel) {
-            return Ok(());
+            return Ok(Waited::in_time(WaitedOn::Fence));
         }
         state.clear(&to.planes, [0.0; 4]);
-        state.flush_and_wait()
+        let signalled = state.flush_and_signal();
+        drop(state);
+        self.wait(signalled?, due)
+    }
+
+    /// The due of a draw or a clear that lands no frame of a decode's: [`DEVICE_WAIT`] from now,
+    /// on the clock of the runtime the draws were made with (module doc, "When a wait fails").
+    pub fn due_from_now(&self) -> MonoTime {
+        self.bound.runtime.deadline_in(DEVICE_WAIT)
+    }
+
+    /// Waits on this thread until the GPU did what `submitted` names, by `due` and the hold past
+    /// it, holding the lock only for each look at the event query (module doc, "When a wait
+    /// fails").
+    fn wait(&self, submitted: Submitted, due: MonoTime) -> Result<Waited, DrawError> {
+        match submitted {
+            Submitted::Fence(value) => wait_for(&self.bound, due, &self.fence, value),
+            Submitted::Query(refused) => {
+                wait_for_query(&self.bound, due, &self.fence, &refused, || {
+                    self.state.lock().query_done()
+                })
+            }
+        }
     }
 
     /// Clears `to` to `colour`, as a target's format converts it, and returns once the GPU did:
@@ -808,7 +987,11 @@ impl PlaneDraw {
     fn clear_to(&self, to: &PlaneTargets, colour: [f32; 4]) -> Result<(), String> {
         let mut state = self.state.lock();
         state.clear(&to.planes, colour);
-        state.flush_and_wait()
+        let signalled = state.flush_and_signal();
+        drop(state);
+        (self.wait(signalled?, self.due_from_now()))
+            .map(drop)
+            .map_err(|why| why.to_string())
     }
 
     /// Has the draws' fence signalled ahead of the context's flush from now (`State`'s
@@ -830,6 +1013,23 @@ impl PlaneDraw {
             value: 0,
         });
         Ok(())
+    }
+
+    /// Signals the draws' fence from the CPU to the value of the last draw or clear
+    /// (`ID3D12Fence::Signal`): a test's stand-in for the GPU finishing work whose signal the
+    /// test held back ([`Call::HeldSignal`]).
+    #[cfg(test)]
+    fn pass_the_fence(&self) -> Result<(), String> {
+        /// `ID3D12Fence::Signal`'s index in its vtable (MinGW-w64's `d3d12.h`, read 2026-12-03).
+        const FENCE_SIGNAL: usize = 10;
+        let value = self.state.lock().value;
+        // SAFETY: the method is ID3D12Fence's `Signal`, of the draws' fence as Direct3D 12 made
+        // it.
+        unsafe {
+            let signal: unsafe extern "system" fn(*mut c_void, u64) -> Hresult =
+                self.fence.method(FENCE_SIGNAL);
+            check("ID3D12Fence::Signal", signal(self.fence.raw(), value))
+        }
     }
 
     /// Has the probe of the context's stream passed its last signal ([`Probe`]): the GPU ran
@@ -1153,23 +1353,32 @@ impl State {
         }
     }
 
-    /// Flushes what the context recorded, and waits on this thread until the GPU did it,
-    /// however long it takes; `Err` where a call failed, or the device was removed.
-    fn flush_and_wait(&mut self) -> Result<(), String> {
-        let value = self.flush_and_signal()?;
-        wait_for(&self.fence, value)
+    /// Flushes what the context recorded, and waits on this thread until the GPU did it, as a
+    /// draw does, its wait bounded by `bound` (module doc, "When a wait fails"): the draws'
+    /// make's, with no lock around the state yet.
+    fn flush_and_wait(&mut self, bound: &Bound) -> Result<Waited, DrawError> {
+        let due = bound.runtime.deadline_in(DEVICE_WAIT);
+        match self.flush_and_signal()? {
+            Submitted::Fence(value) => wait_for(bound, due, &self.fence, value),
+            Submitted::Query(refused) => {
+                wait_for_query(bound, due, &self.fence, &refused, || self.query_done())
+            }
+        }
     }
 
     /// Signals the fence after what the context recorded, in the context's own stream
     /// (`ID3D11DeviceContext4::Signal`, of the fence as its device opened it), and flushes the
     /// context, which submits both: the value the fence reaches once the GPU did what was
-    /// recorded. `Err` where a call failed.
+    /// recorded. Where the signal is refused, the flush submits what was recorded all the same,
+    /// with an end of the event query after it, which the wait polls instead (module doc, "When a
+    /// wait fails"). `Err`, with nothing flushed, only where a test's own signal failed: its
+    /// probe's, or its control's.
     ///
     /// The context's signal is the one that orders the fence after the context's work
     /// (module doc). A signal on the Direct3D 12 queue after the flush does not: on the UHD 630
     /// it passed, at times, before the GPU ran what the flush submitted.
-    fn flush_and_signal(&mut self) -> Result<u64, String> {
-        self.value += 1;
+    fn flush_and_signal(&mut self) -> Result<Submitted, String> {
+        let value = self.value + 1;
         #[cfg(test)]
         let ahead = self.signal_ahead;
         #[cfg(not(test))]
@@ -1179,25 +1388,74 @@ impl State {
         type Signal = unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> Hresult;
         // SAFETY: each method is the named one of its object's interface, under the state's
         // lock: the immediate context's signal of the fence its device opened, or, as a test's
-        // control, the queue's signal of the state's fence; then the context's flush.
+        // control, the queue's signal of the state's fence; where the context's is refused, its
+        // end of the event query its device made; then the context's flush.
         unsafe {
-            if ahead {
+            let submitted = if ahead {
                 let signal: Signal = self.queue.method(QUEUE_SIGNAL);
                 check(
                     "ID3D12CommandQueue::Signal",
-                    signal(self.queue.raw(), self.fence.raw(), self.value),
+                    signal(self.queue.raw(), self.fence.raw(), value),
                 )?;
+                Submitted::Fence(value)
             } else {
                 let signal: Signal = self.signals.method(CONTEXT4_SIGNAL);
-                check(
-                    "ID3D11DeviceContext4::Signal",
-                    signal(self.signals.raw(), self.signalled.raw(), self.value),
-                )?;
+                let result = if refused(Call::Signal) {
+                    E_OUTOFMEMORY
+                } else if refused(Call::HeldSignal) {
+                    0
+                } else {
+                    signal(self.signals.raw(), self.signalled.raw(), value)
+                };
+                match check("ID3D11DeviceContext4::Signal", result) {
+                    Ok(()) => Submitted::Fence(value),
+                    Err(why) => {
+                        let end: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+                            self.context.method(CONTEXT_END);
+                        end(self.context.raw(), self.query.raw());
+                        Submitted::Query(why)
+                    }
+                }
+            };
+            if let Submitted::Fence(value) = submitted {
+                self.value = value;
             }
             let flush: unsafe extern "system" fn(*mut c_void) = self.context.method(CONTEXT_FLUSH);
             flush(self.context.raw());
+            Ok(submitted)
         }
-        Ok(self.value)
+    }
+
+    /// Whether the GPU passed the event query's last end (`ID3D11DeviceContext::GetData`);
+    /// `Err` where the call failed.
+    fn query_done(&self) -> Result<bool, String> {
+        let mut done: i32 = 0;
+        let result = if refused(Call::GetData) {
+            E_OUTOFMEMORY
+        } else {
+            // SAFETY: the method is ID3D11DeviceContext's `GetData`, of the event query its
+            // device made, whose data is a `BOOL`, 4 bytes; the context is called under the
+            // state's lock.
+            unsafe {
+                let get: unsafe extern "system" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *mut c_void,
+                    u32,
+                    u32,
+                ) -> Hresult = self.context.method(CONTEXT_GET_DATA);
+                get(
+                    self.context.raw(),
+                    self.query.raw(),
+                    (&raw mut done).cast(),
+                    4,
+                    0,
+                )
+            }
+        };
+        check("ID3D11DeviceContext::GetData", result)?;
+        // `S_FALSE`, 1, while the GPU has not passed it.
+        Ok(result == 0 && done != 0)
     }
 
     /// Signals the probe of the context's stream after what the context recorded ([`Probe`]),
@@ -1234,8 +1492,9 @@ impl State {
     }
 
     /// Makes the pipelines of the draws (module doc): a draw of each pixel shader into a
-    /// texture of its target's format, with no view bound, and the wait for them.
-    fn make_pipelines(&mut self) -> Result<(), String> {
+    /// texture of its target's format, with no view bound, and the wait for them, bounded by
+    /// `bound`.
+    fn make_pipelines(&mut self, bound: &Bound) -> Result<(), String> {
         let mut kept = Vec::new();
         for (depth, formats) in FORMATS.iter().enumerate() {
             for (plane, &format) in formats.targets.iter().enumerate() {
@@ -1263,7 +1522,9 @@ impl State {
             .map(|(_, view, depth, plane)| (view, None, &self.pixel[*depth][*plane], (2, 2)));
         // SAFETY: the views and shaders are the device's, under the state's lock (`&mut self`).
         unsafe { self.encode_draws(draws) };
-        self.flush_and_wait()
+        (self.flush_and_wait(bound))
+            .map(drop)
+            .map_err(|why| why.to_string())
     }
 
     /// The bytes of `target`'s texels, of `texel` bytes each, read back by the native device once
@@ -1434,6 +1695,26 @@ fn open_fence(d3d12: &Com, fence: &Com, device: &Com) -> Result<Com, String> {
         )
     };
     Com::made("OpenSharedFence", result, out)
+}
+
+/// An event query of `device`'s (`D3D11_QUERY_EVENT`), which a draw whose signal of the fence
+/// was refused waits on (module doc, "When a wait fails").
+fn event_query(device: &Com) -> Result<Com, String> {
+    let desc = QueryDesc {
+        query: D3D11_QUERY_EVENT,
+        misc_flags: 0,
+    };
+    let mut out = null_mut();
+    // SAFETY: the method is ID3D11Device's `CreateQuery`, with a valid description.
+    let result = unsafe {
+        let create: unsafe extern "system" fn(
+            *mut c_void,
+            *const QueryDesc,
+            *mut *mut c_void,
+        ) -> Hresult = device.method(DEVICE_CREATE_QUERY);
+        create(device.raw(), &desc, &mut out)
+    };
+    Com::made("CreateQuery (D3D11_QUERY_EVENT)", result, out)
 }
 
 /// The Direct3D 11 device over `device` that records onto `queue`, its immediate context, and
@@ -1718,41 +1999,215 @@ fn share(texture: &Com) -> Result<Handle, String> {
         .ok_or_else(|| "IDXGIResource1::CreateSharedHandle made no handle".to_owned())
 }
 
-/// Waits on this thread until `fence`, an `ID3D12Fence`, reaches `value`, however long it takes,
-/// with an event of the wait's own, so that waits on several threads need no lock; `Err` where a
-/// call failed, or the device was removed.
-fn wait_for(fence: &Com, value: u64) -> Result<(), String> {
-    if completed(fence) < value {
+/// Waits on this thread until `fence`, an `ID3D12Fence`, reaches `value`, by `due` and then
+/// `bound`'s hold past it ([`within`]): on an event of the wait's own, so that waits on several threads need no lock;
+/// where a call of that wait fails, by polling the fence's value within the same bounds (module
+/// doc, "When a wait fails"). Answers how it waited; [`DrawError::Failed`] where the device was
+/// removed, and [`DrawError::Unwaited`] where the hold passed with the fence short of `value`.
+fn wait_for(bound: &Bound, due: MonoTime, fence: &Com, value: u64) -> Result<Waited, DrawError> {
+    if let Some(reached) = reached(fence, value) {
+        return reached.map(|()| Waited::in_time(WaitedOn::Fence));
+    }
+    // Open until the wait ends, so that the fence never sets a handle closed meanwhile.
+    let mut event = None;
+    let failed = match on_event(fence, value, &mut event) {
+        Ok(made) => {
+            let set = within(bound, due, "the fence's event", |until| {
+                set_by(&*bound.runtime, until, made)
+            });
+            match set {
+                Some((Ok(()), held)) => match reached(fence, value) {
+                    Some(reached) => {
+                        return reached.map(|()| Waited {
+                            on: WaitedOn::Fence,
+                            held,
+                        });
+                    }
+                    None => Ok(format!(
+                        "the fence answers {} once its event is set for {value}",
+                        completed(fence)
+                    )),
+                },
+                Some((Err(why), _)) => Ok(why),
+                None => Err(unanswered("the fence's event", bound)),
+            }
+        }
+        Err(why) => Ok(why),
+    };
+    let waited = failed.and_then(|failed| {
+        log::warn!(
+            kind:% = failed;
+            "the Direct3D 11 draws into a video cache's planes: their wait on their fence's \
+             event failed ({failed}), so the fence's value is polled"
+        );
+        poll(bound, due, "the fence's value", || reached(fence, value)).map(|((), held)| Waited {
+            on: WaitedOn::Polled,
+            held,
+        })
+    });
+    if matches!(waited, Err(DrawError::Unwaited(_))) {
+        // The fence may set it yet, as late as the process's end its caller makes.
+        std::mem::forget(event);
+    }
+    waited
+}
+
+/// Waits on this thread until the GPU passed the event query's last end, as `look` answers it
+/// (`State::query_done`), where the context's signal of the fence was refused, `refused` why
+/// (module doc, "When a wait fails"): polled by `due` and then `bound`'s hold past it. [`DrawError::Failed`] where the
+/// query's call fails with `fence`, the draws' `ID3D12Fence`, answering `UINT64_MAX`, as a
+/// removed device's fence does; [`DrawError::Unwaited`] at once where it fails otherwise, no wait
+/// left to answer, or where the hold passed.
+fn wait_for_query(
+    bound: &Bound,
+    due: MonoTime,
+    fence: &Com,
+    refused: &str,
+    mut look: impl FnMut() -> Result<bool, String>,
+) -> Result<Waited, DrawError> {
+    log::warn!(
+        kind:% = refused;
+        "the Direct3D 11 draws into a video cache's planes: the context's signal of their fence \
+         was refused ({refused}), so they are flushed and waited for on an event query"
+    );
+    let failed = |why: String| match completed(fence) {
+        u64::MAX => DrawError::Failed("the device was removed".to_owned()),
+        _ => DrawError::Unwaited(format!("{refused}, and the event query after them: {why}")),
+    };
+    poll(bound, due, "the event query", || match look() {
+        Ok(true) => Some(Ok(())),
+        Ok(false) => None,
+        Err(why) => Some(Err(failed(why))),
+    })
+    .map(|((), held)| Waited {
+        on: WaitedOn::Queried,
+        held,
+    })
+}
+
+/// Sets an event of the wait's own, kept in `event`, on `fence`'s reaching `value`: the event's
+/// handle; `Err` naming the call that failed.
+fn on_event(fence: &Com, value: u64, event: &mut Option<Handle>) -> Result<*mut c_void, String> {
+    let made = if refused(Call::CreateEvent) {
+        null_mut()
+    } else {
         // SAFETY: an auto-reset event, unnamed, with no security attributes; closed as the
         // handle drops.
-        let event = NonNull::new(unsafe { CreateEventW(null(), 0, 0, null()) })
-            .map(Handle)
-            .ok_or_else(|| format!("CreateEventW: {}", std::io::Error::last_os_error()))?;
-        // SAFETY: the method is ID3D12Fence's `SetEventOnCompletion`, with the wait's event,
-        // which is open until the wait returns.
-        unsafe {
-            let on_completion: unsafe extern "system" fn(*mut c_void, u64, *mut c_void) -> Hresult =
-                fence.method(FENCE_SET_EVENT_ON_COMPLETION);
-            check(
-                "ID3D12Fence::SetEventOnCompletion",
-                on_completion(fence.raw(), value, event.0.as_ptr()),
-            )?;
-            if WaitForSingleObject(event.0.as_ptr(), INFINITE) != WAIT_OBJECT_0 {
-                return Err(format!(
-                    "the wait for the draw: {}",
+        unsafe { CreateEventW(null(), 0, 0, null()) }
+    };
+    let made = NonNull::new(made)
+        .ok_or_else(|| format!("CreateEventW: {}", std::io::Error::last_os_error()))?;
+    let made = event.insert(Handle(made)).0.as_ptr();
+    // SAFETY: the method is ID3D12Fence's `SetEventOnCompletion`, with the wait's event, which
+    // is open until the wait ends ([`wait_for`]).
+    unsafe {
+        let on_completion: unsafe extern "system" fn(*mut c_void, u64, *mut c_void) -> Hresult =
+            fence.method(FENCE_SET_EVENT_ON_COMPLETION);
+        let result = if refused(Call::SetEventOnCompletion) {
+            E_OUTOFMEMORY
+        } else {
+            on_completion(fence.raw(), value, made)
+        };
+        check("ID3D12Fence::SetEventOnCompletion", result)?;
+    }
+    Ok(made)
+}
+
+/// Waits on this thread until `event`, a wait's own ([`on_event`]), is set, or `until` has
+/// passed on `runtime`'s clock: `None` past it, and `Err` where the wait failed.
+fn set_by(
+    runtime: &dyn Runtime,
+    until: MonoTime,
+    event: *mut c_void,
+) -> Option<Result<(), String>> {
+    loop {
+        let left = until.saturating_duration_since(runtime.now());
+        if left.is_zero() {
+            return None;
+        }
+        // Whole milliseconds, rounded up, short of `INFINITE` (`u32::MAX`): a timeout passed on
+        // the host's clock, which the runtime's is asked again after.
+        let millis = u32::try_from(left.as_nanos().div_ceil(1_000_000))
+            .map_or(u32::MAX - 1, |millis| millis.min(u32::MAX - 1));
+        let waited = if refused(Call::WaitForSingleObject) {
+            WAIT_FAILED
+        } else {
+            // SAFETY: the wait's event, open until the wait ends ([`wait_for`]).
+            unsafe { WaitForSingleObject(event, millis) }
+        };
+        match waited {
+            WAIT_OBJECT_0 => return Some(Ok(())),
+            WAIT_TIMEOUT => {}
+            _ => {
+                return Some(Err(format!(
+                    "WaitForSingleObject answered {waited:#x}: {}",
                     std::io::Error::last_os_error()
-                ));
+                )));
             }
         }
     }
+}
+
+/// Whether `fence`, an `ID3D12Fence`, has reached `value`: `None` while it has not, and
+/// [`DrawError::Failed`] where it answers `UINT64_MAX`, as a removed device's fence does.
+fn reached(fence: &Com, value: u64) -> Option<Result<(), DrawError>> {
     match completed(fence) {
-        // A removed device's fence answers `UINT64_MAX`, which says nothing of its writes.
-        u64::MAX => Err("the device was removed".to_owned()),
-        reached if reached >= value => Ok(()),
-        reached => Err(format!(
-            "the fence answers {reached} after the wait for {value}"
-        )),
+        u64::MAX => Some(Err(DrawError::Failed("the device was removed".to_owned()))),
+        reached if reached >= value => Some(Ok(())),
+        _ => None,
     }
+}
+
+/// `look`'s answer, asked now and after each of the crate's pauses between a poll's questions
+/// (`crate::core::device_wait::poll_until`) until it has one, by `due` and then `bound`'s hold
+/// past it ([`within`]), with whether it came only in the hold; past the hold, [`unanswered`],
+/// naming `what` it polled.
+fn poll<T>(
+    bound: &Bound,
+    due: MonoTime,
+    what: &str,
+    mut look: impl FnMut() -> Option<Result<T, DrawError>>,
+) -> Result<(T, bool), DrawError> {
+    let polled = within(bound, due, what, |until| {
+        poll_until(&*bound.runtime, until, &mut look)
+    });
+    match polled {
+        Some((answer, held)) => answer.map(|answer| (answer, held)),
+        None => Err(unanswered(what, bound)),
+    }
+}
+
+/// `wait`'s answer by `due`, the wait's deadline (module doc, "When a wait fails"), or, where it
+/// gave none by then, the GPU's work stalled, by `bound`'s hold past it,
+/// the first stall of each `what` waited on logged: with whether it came only in the hold, and
+/// `None` where it gave none by either. `wait` answers by the instant it is given, or `None` past
+/// it; asked with a deadline passed, once more.
+fn within<T>(
+    bound: &Bound,
+    due: MonoTime,
+    what: &str,
+    mut wait: impl FnMut(MonoTime) -> Option<T>,
+) -> Option<(T, bool)> {
+    if let Some(answer) = wait(due) {
+        return Some((answer, false));
+    }
+    log::warn!(
+        kind:% = format!("a stall on {what}");
+        "the Direct3D 11 draws into a video cache's planes: {what} did not answer the GPU done \
+         with them in {:.1} s, so their wait holds up to {:.1} s more",
+        DEVICE_WAIT.as_secs_f64(),
+        bound.hold.as_secs_f64()
+    );
+    wait(due.saturating_add(bound.hold)).map(|answer| (answer, true))
+}
+
+/// A wait that `what` it asked did not answer within `bound`, [`DEVICE_WAIT`] and its hold after
+/// it: [`DrawError::Unwaited`].
+fn unanswered(what: &str, bound: &Bound) -> DrawError {
+    DrawError::Unwaited(format!(
+        "{what} did not answer the GPU done with the draws in {:.1} s",
+        (DEVICE_WAIT + bound.hold).as_secs_f64()
+    ))
 }
 
 /// `fence`'s value, an `ID3D12Fence`'s.
@@ -1763,6 +2218,52 @@ fn completed(fence: &Com) -> u64 {
             fence.method(FENCE_GET_COMPLETED_VALUE);
         completed(fence.raw())
     }
+}
+
+/// A call of a draw's submission or of its wait that a test refuses on its thread
+/// ([`refused`]), so that the paths past its failure run on a device that does not fail it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Call {
+    /// `CreateEventW`, of a wait's event: it makes none.
+    CreateEvent,
+    /// `ID3D12Fence::SetEventOnCompletion`: it answers `E_OUTOFMEMORY`.
+    SetEventOnCompletion,
+    /// `WaitForSingleObject` on the event: it answers `WAIT_FAILED`.
+    WaitForSingleObject,
+    /// `ID3D11DeviceContext4::Signal` of the draws' fence: it answers `E_OUTOFMEMORY`.
+    Signal,
+    /// `ID3D11DeviceContext4::Signal` of the draws' fence: it is not made, and answers `S_OK`,
+    /// so that the fence stays short of the draws' value, as where the GPU never finishes them.
+    HeldSignal,
+    /// `ID3D11DeviceContext::GetData` of the event query: it answers `E_OUTOFMEMORY`.
+    GetData,
+}
+
+/// `E_OUTOFMEMORY`, a refused call's answer ([`refused`]).
+const E_OUTOFMEMORY: Hresult = 0x8007_000e_u32.cast_signed();
+
+/// `WAIT_FAILED`, a refused wait's answer ([`refused`]).
+const WAIT_FAILED: u32 = u32::MAX;
+
+#[cfg(test)]
+thread_local! {
+    /// The calls a test refuses on this thread ([`refused`]).
+    static REFUSING: std::cell::Cell<&'static [Call]> = const { std::cell::Cell::new(&[]) };
+    /// How many times one of them was met since the test began refusing them.
+    static REFUSALS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a test refuses `call` on this thread, counted where it does (`tests`' `refusing`):
+/// never outside the tests, where the call is made.
+fn refused(call: Call) -> bool {
+    #[cfg(test)]
+    if REFUSING.get().contains(&call) {
+        REFUSALS.set(REFUSALS.get() + 1);
+        return true;
+    }
+    #[cfg(not(test))]
+    let _ = call;
+    false
 }
 
 #[cfg(test)]

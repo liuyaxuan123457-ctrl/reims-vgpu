@@ -37,6 +37,11 @@ pub mod image_description;
 mod known_keys;
 mod lists;
 pub mod message;
+/// The keys and message types the protocol names: public to tests and the `testkit` feature, for
+/// the host-only harness's guest.
+#[cfg(any(test, feature = "testkit"))]
+pub mod names;
+#[cfg(not(any(test, feature = "testkit")))]
 mod names;
 pub mod plist;
 pub mod sample_buffer;
@@ -44,7 +49,8 @@ mod session;
 pub mod status;
 
 pub use decoder::{
-    Backend, BackendDecoder, Decoded, DecoderConfig, Stream, TileLimits, TileRegion,
+    Backend, BackendDecoder, Decoded, DecoderConfig, OutputAlignment, Stream, TileLimits,
+    TileRegion,
 };
 pub use encoder::{BackendEncoder, Encoder, EncoderBackend, EncoderConfig, SourceFrame};
 pub use host::{Answer, Codec, Decoder, Host};
@@ -67,3 +73,13 @@ impl WireError {
         }
     }
 }
+
+/// The code a session counts each message of the guest's it cannot read under ([`Link::count`]),
+/// its line logged once a boot for each kind of [`WireError`]: the message is carried out no
+/// further.
+pub const MESSAGE_UNREAD: &str = "vt-message-unread";
+
+/// The code an encoder session counts each property set under that its running encoder cannot
+/// take ([`Link::count`]), its line logged once a boot for each property: the set is answered
+/// the encoder's status, and the property keeps its earlier value.
+pub const ENCODER_PROPERTY_REFUSED: &str = "vt-encoder-property-refused";

@@ -154,6 +154,8 @@ static const Selector kSelectors[] = {
 	{"kRgfxAccelMethodSurfaceBlock", kRgfxAccelMethodSurfaceBlock, false},
 	{"kRgfxAccelMethodDeviceInfo", kRgfxAccelMethodDeviceInfo, false},
 	{"kRgfxAccelMethodSurfaceWrites", kRgfxAccelMethodSurfaceWrites, false},
+	{"kRgfxAccelMethodSharedTextureExport", kRgfxAccelMethodSharedTextureExport, false},
+	{"kRgfxAccelMethodSharedTextureImport", kRgfxAccelMethodSharedTextureImport, false},
 	{"kRgfxSharedEventMethodExport", kRgfxSharedEventMethodExport, true},
 	{"kRgfxSharedEventMethodImport", kRgfxSharedEventMethodImport, true},
 };
@@ -321,6 +323,10 @@ static void features()
 		kRgfxKextFeaturePoolAddresses,
 		kRgfxKextFeaturePrivateBlocks,
 		kRgfxKextFeatureImportAddresses,
+		kRgfxKextFeatureUnchangingPages,
+		kRgfxKextFeatureSoleHolderPages,
+		kRgfxKextFeatureSharedTextures,
+		kRgfxKextFeatureAnsweredCreates,
 	};
 	for (unsigned i = 0; i < sizeof(bits) / sizeof(bits[0]); i++)
 		CHECK(bits[i] == uint64_t(1) << i);
@@ -332,6 +338,7 @@ static void features()
 	CHECK(kRgfxAccelMethodTakeAnswers == 7);
 	CHECK(kRgfxSubmitDeferred == 1);
 	CHECK(kRgfxSubmitShared == 2);
+	CHECK(kRgfxSubmitAnswered == 4);
 	CHECK(kRgfxSubmitKeyWords * sizeof(uint64_t) == 32);
 	CHECK(kRgfxAccelMethodSurfaceBlockRelease == 8);
 	CHECK(kRgfxAccelMethodSurfaceRetire == 9);
@@ -355,6 +362,9 @@ static void features()
 	CHECK(kRgfxAccelMethodPrivateTake == 18);
 	CHECK(kRgfxAccelMethodPrivateGive == 22);
 	CHECK(!sandboxAllows(19) && !sandboxAllows(20) && !sandboxAllows(21));
+	// A shared texture's export and import at the next two the sandbox allows.
+	CHECK(kRgfxAccelMethodSharedTextureExport == 23);
+	CHECK(kRgfxAccelMethodSharedTextureImport == 24);
 }
 
 int main()

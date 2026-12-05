@@ -93,8 +93,9 @@ std::string installNamePath(const std::string &name, NSURL *loader)
 	};
 	if (!name.empty() && name[0] == '/')
 		return name;
-	static const std::string executable = "@executable_path/";
-	static const std::string loaderPath = "@loader_path/";
+	// Never destroyed: a pipeline may be made on any thread while the process exits.
+	static const std::string &executable = *new std::string("@executable_path/");
+	static const std::string &loaderPath = *new std::string("@loader_path/");
 	if (name.compare(0, executable.size(), executable) == 0) {
 		char path[PATH_MAX];
 		uint32_t size = sizeof(path);
@@ -148,7 +149,7 @@ NSArray *arrayOf(id object, std::initializer_list<const char *> names)
 /// Metal reads it when it creates the pipeline (at each creation, so a replaced file links its new
 /// code), and its own install names after. A name loads from its file whether or not a preloaded
 /// library exports what it is linked for, as Metal's creation needs it to (the runtime's
-/// DynamicLibraries, read from code: measured on an M3 Max and an M4; the AMD Radeon Pro 5300M
+/// DynamicLibraries, measured on an M3 Max and an M4; the AMD Radeon Pro 5300M
 /// refuses a kernel whose name loads nothing beside a preloaded library that exports its symbol,
 /// oracle_fnptr's "unresolved preloaded"). Metal loads the names of a library made from a file
 /// alone: a name that a library made of bytes or of source names refuses the pipeline, where its
@@ -168,7 +169,8 @@ bool pipelineLibraries(MTLComputePipelineDescriptor *descriptor, RgfxFunction *k
 {
 	// On an Apple GPU a library of no file loads its names from the executable's directory too.
 	const bool apple = rgfxAppleGPU(device);
-	static const std::string executable = "@executable_path/";
+	// Never destroyed, as installNamePath's.
+	static const std::string &executable = *new std::string("@executable_path/");
 	std::set<std::string> loadedNames;
 	std::deque<std::pair<std::string, NSURL *>> pending;
 	auto dependenciesOf = [&](RgfxResource *resource) {
@@ -529,11 +531,7 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
 		                                          error:error];
 	}
 	id<MTLFunction> function = descriptor.computeFunction;
-	if (NSError *unspecialised = [RgfxFunction rgfxUnspecialisedError:function role:@"function"]) {
-		if (error)
-			*error = unspecialised;
-		return nil;
-	}
+	[RgfxFunction rgfxEndAtUnspecialised:function role:@"function" pipeline:@"Compute" device:device];
 	if (function == nil) {
 		if (error)
 			*error = RgfxMakeError(RgfxMetalErrorInvalidDescriptor,
@@ -549,6 +547,11 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
 	if (id<MTLFunction> foreign = RgfxCollectLinkedFunctions(descriptor.linkedFunctions, linked)) {
 		if (error)
 			*error = foreignFunctionError(@"linked function", foreign);
+		return nil;
+	}
+	if (NSError *unspecialised = RgfxUnspecialisedLinkedError(descriptor.linkedFunctions, device)) {
+		if (error)
+			*error = unspecialised;
 		return nil;
 	}
 
@@ -859,7 +862,7 @@ NSError *RgfxComputeProgressError(BOOL hasProgress, NSInteger progress, BOOL has
 // --- MTLComputePipelineStateSPI ------------------------------------------------------------
 // The members of Metal's compute-pipeline SPI that the AMD 5300M's and the Intel 630's pipelines
 // both answer (measured with respondsToSelector:, macOS 26.7.1, tools/oracle/oracle_spi_members.m),
-// each as Metal's base pipeline, _MTLComputePipelineState, answers it (read from code, macOS
+// each as Metal's base pipeline, _MTLComputePipelineState, answers it (macOS
 // 27.0.1).
 
 // Metal's base pipeline answers gpuResourceID with gpuHandle, and gpuHandle with resourceIndex: so

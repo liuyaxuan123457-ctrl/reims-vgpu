@@ -8,20 +8,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::core::runtime::{Runtime as _, StdRuntime};
+use reims_vgpu_video_conformance::marks::{Ended, Marks};
+
+use crate::core::runtime::{MonoTime, Runtime as _, StdRuntime, virtual_time::VirtualRuntime};
 
 use super::super::d3d12::{
     Com, Device, Guid, Hresult, SharedTexture, check, default_adapter_device_references,
     default_adapter_device_references_once_let_go, guid, process_gpu_memory_settled,
 };
-use super::super::display::Display;
+use super::super::display::{Display, Error};
 use super::super::frame::{Frame, PlaneRows};
 use super::super::h264::H264Decoder;
 use super::super::hevc::HevcDecoder;
 use super::super::readback::{ReadbackWay, read_back_by};
 use super::super::surface::SurfaceFormat;
 use super::super::teardown::Stream;
-use super::{PlaneDraw, PlaneTargets, covers};
+use super::{Call, PlaneDraw, PlaneTargets, covers};
 
 /// The streams of the directories `RVG_VA_STREAMS` lists (as `PATH` lists them): each H.264
 /// (`.264`) and HEVC (`.265`) file, in name order.
@@ -39,6 +41,14 @@ fn streams() -> Vec<PathBuf> {
     streams.sort();
     assert!(!streams.is_empty(), "no streams in {dirs:?}");
     streams
+}
+
+/// What the conformance suite's scripts say of the streams in `RVG_VA_STREAMS`'s directories
+/// beside them ([`Marks`]): the streams the decoder refuses, and the range extensions' streams.
+fn marks() -> Marks {
+    let dirs =
+        std::env::var_os("RVG_VA_STREAMS").expect("RVG_VA_STREAMS: the streams' directories");
+    Marks::read(std::env::split_paths(&dirs)).expect("the suite's lists")
 }
 
 /// `frame`'s crop as `vaGetImage` reads it back: the luma's rows and the chroma's, each row's
@@ -89,11 +99,16 @@ fn times(draws: &[Duration]) -> String {
 }
 
 /// Every picture of each H.264 and HEVC stream of `RVG_VA_STREAMS`, 8 and 10 bits, drawn into
-/// targets of its crop's size, made before its first picture, holds exactly what `vaGetImage`
-/// reads back of its crop, the luma's samples and the chroma's pairs, as the CPU's copy writes
-/// them; the draws, made before the first stream, say how long they took to make, and each
-/// stream how long its targets took and its draws did, the first apart from the rest. Run
-/// holding the GPU, on vaon12 on the default adapter.
+/// targets of its crop's size and depth, made before the first picture of that size and depth,
+/// holds exactly what `vaGetImage` reads back of its crop, the luma's samples and the chroma's
+/// pairs, as the CPU's copy writes them; the draws, made before the first stream, say how long
+/// they took to make, and each stream how long its targets took and its draws did, the first
+/// apart from the rest. A stream the suite's scripts name as refused ([`marks`]) must be refused
+/// as they say, after the pictures they say, which are drawn; it is named and counted. Any other
+/// refusal fails, as does a named stream that decodes whole ([`Marks::judge`]), and a run with
+/// no picture drawn. The range extensions' streams are left out, named and counted: the
+/// decoders land Main and Main 10 pictures alone. A leading picture the HEVC decoder skips is no
+/// refusal. Run holding the GPU, on vaon12 on the default adapter.
 #[test]
 #[ignore = "needs vaon12 and test streams: run on the Windows host"]
 fn each_picture_drawn_into_its_targets_is_what_get_image_reads_back() {
@@ -102,17 +117,23 @@ fn each_picture_drawn_into_its_targets_is_what_get_image_reads_back() {
     read_back_by(Some(ReadbackWay::GetImage));
     let display = Display::open_adapter(None, StdRuntime::shared()).expect("a VA display");
     let made = clock.now();
-    let draw = PlaneDraw::new(None).expect("the plane draws");
+    let draw = PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("the plane draws");
     eprintln!(
         "d3d11: the draws made in {:.3} ms",
         clock.elapsed_since(made).as_secs_f64() * 1e3
     );
+    let marks = marks();
     let (mut pictures, mut differ) = (0usize, Vec::new());
+    let (mut refused, mut left_out) = (Vec::new(), Vec::new());
     for stream in streams() {
         let name = stream
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        if marks.is_range_extensions(&name) {
+            left_out.push(name);
+            continue;
+        }
         let file = std::fs::read(&stream).expect("a stream");
         let hevc = name.ends_with(".265");
         let units = if hevc {
@@ -131,6 +152,12 @@ fn each_picture_drawn_into_its_targets_is_what_get_image_reads_back() {
             frame.sync().expect("the decode");
             let texture = frame.texture().expect("a picture in a shared texture");
             let size = (frame.width(), frame.height());
+            if (targets.as_ref())
+                .is_some_and(|to| to.size() != size || to.is_10_bit() != texture.is_10_bit())
+            {
+                // A stream that changes its pictures' size or depth.
+                targets = None;
+            }
             let to = targets.get_or_insert_with(|| {
                 let start = clock.now();
                 let made = draw
@@ -145,9 +172,8 @@ fn each_picture_drawn_into_its_targets_is_what_get_image_reads_back() {
                 );
                 made
             });
-            assert_eq!(to.size(), size, "one size a stream");
             let start = clock.now();
-            draw.draw(&texture, frame.crop_origin(), to, size)
+            draw.draw(&texture, frame.crop_origin(), to, size, frame.deadline())
                 .expect("the draw");
             draws.push(clock.elapsed_since(start));
             let drawn = draw.read_back(to).expect("the targets' read back");
@@ -161,29 +187,56 @@ fn each_picture_drawn_into_its_targets_is_what_get_image_reads_back() {
             }
             pictures += 1;
         };
+        // The stream's pictures, and the refusal that stopped it.
+        let (mut decoded, mut stopped) = (0usize, None);
         for (id, unit) in units.iter().enumerate() {
             let id = u64::try_from(id).expect("an id");
             let frames = match (&mut h264, &mut h265) {
                 (Some(decoder), _) => decoder.decode(unit, id),
                 (_, Some(decoder)) => decoder.decode(unit, id),
                 _ => unreachable!("a decoder"),
+            };
+            match frames {
+                Ok(frames) => {
+                    decoded += frames.len();
+                    frames.iter().for_each(&mut land);
+                }
+                Err(Error::HevcBitstream(crate::codec::hevc::Error::SkippedLeadingPicture)) => {}
+                Err(error) => {
+                    stopped = Some(error);
+                    break;
+                }
             }
-            .expect("a decode");
-            frames.iter().for_each(&mut land);
         }
-        let flushed = match (&mut h264, &mut h265) {
-            (Some(decoder), _) => decoder.flush(),
-            (_, Some(decoder)) => decoder.flush(),
-            _ => unreachable!("a decoder"),
+        let refusal = stopped.as_ref().map(ToString::to_string);
+        let ended = refusal.as_deref().map_or(Ended::Whole, Ended::Refused);
+        match marks.judge(&name, decoded, ended) {
+            Ok(Some(line)) => refused.push(line),
+            Ok(None) => {
+                let flushed = match (&mut h264, &mut h265) {
+                    (Some(decoder), _) => decoder.flush(),
+                    (_, Some(decoder)) => decoder.flush(),
+                    _ => unreachable!("a decoder"),
+                }
+                .expect("the flush");
+                flushed.iter().for_each(&mut land);
+            }
+            Err(why) => panic!("{why}"),
         }
-        .expect("the flush");
-        flushed.iter().for_each(&mut land);
         drop(land);
         eprintln!("d3d11: {name}: {}", times(&draws));
     }
     eprintln!(
         "d3d11: {pictures} pictures drawn, {} differ: {differ:?}",
         differ.len()
+    );
+    eprintln!(
+        "d3d11: {} streams refused as the suite's scripts say: {refused:?}",
+        refused.len()
+    );
+    eprintln!(
+        "d3d11: {} range extensions streams left out: {left_out:?}",
+        left_out.len()
     );
     assert!(pictures > 0);
     assert!(differ.is_empty(), "{differ:?}");
@@ -245,7 +298,7 @@ fn past_picture(
 #[test]
 #[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
 fn a_draw_short_of_its_targets_leaves_zeros_past_the_picture_only_where_they_owe_them() {
-    let draw = PlaneDraw::new(None).expect("the plane draws");
+    let draw = PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("the plane draws");
     for ten_bit in [false, true] {
         let texture = source(ten_bit);
         let sample = if ten_bit { 2 } else { 1 };
@@ -261,7 +314,7 @@ fn a_draw_short_of_its_targets_leaves_zeros_past_the_picture_only_where_they_owe
             if owed {
                 to.owe_zeros();
             }
-            draw.draw(&texture, (0, 0), &to, (32, 16))
+            draw.draw(&texture, (0, 0), &to, (32, 16), draw.due_from_now())
                 .expect("the draw");
             assert!(
                 !to.owes_zeros(),
@@ -325,7 +378,7 @@ fn misc_flags(texture: &Com) -> u32 {
 #[test]
 #[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
 fn the_targets_are_shared_by_nt_handle_with_no_keyed_mutex() {
-    let draw = PlaneDraw::new(None).expect("the plane draws");
+    let draw = PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("the plane draws");
     for ten_bit in [false, true] {
         let to = draw
             .targets((64, 48), ten_bit)
@@ -352,13 +405,13 @@ fn the_targets_are_shared_by_nt_handle_with_no_keyed_mutex() {
 #[test]
 #[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
 fn zero_owed_clears_only_targets_that_owe_zeros() {
-    let draw = PlaneDraw::new(None).expect("the plane draws");
+    let draw = PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("the plane draws");
     for ten_bit in [false, true] {
         let to = draw.targets((64, 48), ten_bit).expect("the targets");
         draw.clear_to(&to, [255.0; 4]).expect("the targets' clear");
         let before = draw.read_back(&to).expect("the targets' read back");
         assert!(before.iter().all(|plane| plane.iter().any(|&b| b != 0)));
-        draw.zero_owed(&to).expect("no clear");
+        draw.zero_owed(&to, draw.due_from_now()).expect("no clear");
         assert_eq!(
             draw.read_back(&to).expect("a read back"),
             before,
@@ -366,14 +419,14 @@ fn zero_owed_clears_only_targets_that_owe_zeros() {
         );
         to.owe_zeros();
         to.written();
-        draw.zero_owed(&to).expect("no clear");
+        draw.zero_owed(&to, draw.due_from_now()).expect("no clear");
         assert_eq!(
             draw.read_back(&to).expect("a read back"),
             before,
             "{ten_bit}: written"
         );
         to.owe_zeros();
-        draw.zero_owed(&to).expect("the clear");
+        draw.zero_owed(&to, draw.due_from_now()).expect("the clear");
         assert!(!to.owes_zeros(), "{ten_bit}: none owed after");
         let after = draw.read_back(&to).expect("a read back");
         assert!(
@@ -435,7 +488,7 @@ struct Arm {
 /// the native Direct3D 11 device's.
 fn reads_as_draws_return(signal_ahead: bool) -> ([Arm; 3], u32, usize) {
     const SIZE: (u32, u32) = (1920, 1080);
-    let draw = PlaneDraw::new(None).expect("the plane draws");
+    let draw = PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("the plane draws");
     (draw.probe_the_stream()).unwrap_or_else(|why| failed(&draw, "the stream's probe", &why));
     let device = Device::new(None).expect("a Direct3D 12 device");
     let luma = vec![0x80_u8; (SIZE.0 * SIZE.1) as usize];
@@ -459,8 +512,8 @@ fn reads_as_draws_return(signal_ahead: bool) -> ([Arm; 3], u32, usize) {
     // A draw, its read at once, and whether the probe had passed as the draw returned and as
     // the read did.
     let draw_and_read = |texture: &Arc<SharedTexture>, to: &PlaneTargets| {
-        (draw.draw(texture, (0, 0), to, SIZE))
-            .unwrap_or_else(|why| failed(&draw, "the draw", &why));
+        (draw.draw(texture, (0, 0), to, SIZE, draw.due_from_now()))
+            .unwrap_or_else(|why| failed(&draw, "the draw", &why.to_string()));
         let passed = draw.probe_passed() == Some(true);
         let got = read(to);
         (got, passed, draw.probe_passed() == Some(true))
@@ -471,7 +524,8 @@ fn reads_as_draws_return(signal_ahead: bool) -> ([Arm; 3], u32, usize) {
     // it is drawn over, which it differs from in every byte.
     clear(&to);
     let cleared = read(&to);
-    (draw.draw(&texture, (0, 0), &to, SIZE)).unwrap_or_else(|why| failed(&draw, "a draw", &why));
+    (draw.draw(&texture, (0, 0), &to, SIZE, draw.due_from_now()))
+        .unwrap_or_else(|why| failed(&draw, "a draw", &why.to_string()));
     std::thread::sleep(Duration::from_millis(500));
     let picture = read(&to);
     for (plane, (p, c)) in ["luma", "chroma"].iter().zip(picture.iter().zip(&cleared)) {
@@ -487,7 +541,8 @@ fn reads_as_draws_return(signal_ahead: bool) -> ([Arm; 3], u32, usize) {
     let busy = {
         let stop = Arc::clone(&stop);
         StdRuntime::thread("busy plane draw", move || {
-            let other = PlaneDraw::new(None).expect("a second plane draw");
+            let other =
+                PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("a second plane draw");
             let targets = (other.targets(SIZE, false))
                 .unwrap_or_else(|why| failed(&other, "its targets", &why));
             let mut clears = 0_u32;
@@ -642,6 +697,354 @@ fn a_fence_signalled_ahead_of_its_flush_passes_before_the_draws_ran() {
     );
 }
 
+/// Runs `body` with `calls` refused on this thread (`super::refused`), and answers how many
+/// times one of them was met.
+fn refusing(calls: &'static [Call], body: impl FnOnce()) -> u32 {
+    super::REFUSING.set(calls);
+    super::REFUSALS.set(0);
+    body();
+    super::REFUSING.set(&[]);
+    super::REFUSALS.get()
+}
+
+/// How many pictures [`each_draw_returns_once_the_gpu_ran_it`] draws with a call refused.
+const REFUSED_DRAWS: usize = 8;
+
+/// With `calls` refused on the test's thread, [`REFUSED_DRAWS`] pictures of 1080p NV12, each
+/// drawn into new targets, which are then cleared to the zeros they are said to owe: each draw
+/// and each clear returns `Ok` only once the GPU ran it, the probe of the context's stream
+/// (`super::Probe`), which the context signals after its work, passed as it returns; and the
+/// targets then read the picture, as drawn with no call refused, and then zeros. Panics where
+/// one does not, or where no call was refused, each fence having passed before its wait.
+fn each_draw_returns_once_the_gpu_ran_it(calls: &'static [Call]) {
+    const SIZE: (u32, u32) = (1920, 1080);
+    let draw = PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("the plane draws");
+    (draw.probe_the_stream()).unwrap_or_else(|why| failed(&draw, "the stream's probe", &why));
+    let device = Device::new(None).expect("a Direct3D 12 device");
+    let texture = (device.shared_texture(SurfaceFormat::Nv12, SIZE.0, SIZE.1))
+        .unwrap_or_else(|why| failed(&draw, "a shared texture", &why));
+    let luma = vec![0x80_u8; (SIZE.0 * SIZE.1) as usize];
+    let chroma = [0x40_u8, 0xbf].repeat((SIZE.0 / 2 * (SIZE.1 / 2)) as usize);
+    (device.upload(&texture, [&luma, &chroma]))
+        .unwrap_or_else(|why| failed(&draw, "the picture's upload", &why));
+    let texture = Arc::new(texture);
+    let new_targets =
+        || (draw.targets(SIZE, false)).unwrap_or_else(|why| failed(&draw, "the targets", &why));
+    let read = |to: &PlaneTargets| {
+        (draw.read_back(to)).unwrap_or_else(|why| failed(&draw, "the targets' read back", &why))
+    };
+    let picture = {
+        let to = new_targets();
+        (draw.draw(&texture, (0, 0), &to, SIZE, draw.due_from_now()))
+            .unwrap_or_else(|why| failed(&draw, "a draw", &why.to_string()));
+        read(&to)
+    };
+    let met = refusing(calls, || {
+        for n in 0..REFUSED_DRAWS {
+            let to = new_targets();
+            let drawn = draw.draw(&texture, (0, 0), &to, SIZE, draw.due_from_now());
+            let ran = draw.probe_passed() == Some(true);
+            assert!(
+                drawn.is_ok() && ran,
+                "{calls:?}, draw {n}: {drawn:?}, its stream ran as it returned: {ran}; {}",
+                draw.removed_reasons()
+            );
+            assert!(read(&to) == picture, "{calls:?}, draw {n}: not the picture");
+            to.owe_zeros();
+            let cleared = draw.zero_owed(&to, draw.due_from_now());
+            let ran = draw.probe_passed() == Some(true);
+            assert!(
+                cleared.is_ok() && ran,
+                "{calls:?}, clear {n}: {cleared:?}, its stream ran as it returned: {ran}; {}",
+                draw.removed_reasons()
+            );
+            assert!(
+                read(&to).iter().all(|plane| plane.iter().all(|&b| b == 0)),
+                "{calls:?}, clear {n}: not every byte reads zero"
+            );
+        }
+    });
+    assert!(
+        met > 0,
+        "{calls:?}: no call was refused, each fence having passed before its wait"
+    );
+}
+
+/// Each call of a wait on the draws' fence's event that may fail refused, the event's make, its
+/// set on the fence's completion and the wait on it: each draw and each clear of the zeros its
+/// targets owe still returns only once the GPU ran it ([`each_draw_returns_once_the_gpu_ran_it`]),
+/// as where the call succeeds, and never with the GPU still writing targets its caller would then
+/// write by the CPU. Run holding the GPU, on the default adapter.
+#[test]
+#[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
+fn a_draw_whose_wait_on_its_fences_event_fails_returns_once_the_gpu_ran_it() {
+    each_draw_returns_once_the_gpu_ran_it(&[Call::CreateEvent]);
+    each_draw_returns_once_the_gpu_ran_it(&[Call::SetEventOnCompletion]);
+    each_draw_returns_once_the_gpu_ran_it(&[Call::WaitForSingleObject]);
+}
+
+/// The context's signal of the draws' fence refused: each draw and each clear of the zeros its
+/// targets owe still returns only once the GPU ran it ([`each_draw_returns_once_the_gpu_ran_it`]),
+/// as where the signal succeeds, and never with its work recorded and not submitted, which a later
+/// flush would submit with no wait for it. Run holding the GPU, on the default adapter.
+#[test]
+#[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
+fn a_draw_whose_fence_signal_is_refused_returns_once_the_gpu_ran_it() {
+    each_draw_returns_once_the_gpu_ran_it(&[Call::Signal]);
+}
+
+/// The context's signal of the draws' fence refused, and then the event query's answer too: a
+/// draw and a clear of the zeros its targets owe are each [`super::DrawError::Unwaited`] at once,
+/// inside [`super::DEVICE_WAIT`], since no wait can answer, their caller to end the process,
+/// naming both calls; and their work was submitted all the same, the probe of the context's
+/// stream (`super::Probe`), which the context signals after it, passing soon after. Run holding
+/// the GPU, on the default adapter.
+#[test]
+#[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
+fn a_draw_whose_signal_and_query_are_refused_is_unwaited() {
+    let draw = PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("the plane draws");
+    (draw.probe_the_stream()).unwrap_or_else(|why| failed(&draw, "the stream's probe", &why));
+    let texture = source(false);
+    let to =
+        (draw.targets((64, 48), false)).unwrap_or_else(|why| failed(&draw, "the targets", &why));
+    let submitted = || {
+        let clock = StdRuntime;
+        let start = clock.now();
+        while draw.probe_passed() != Some(true) {
+            assert!(
+                clock.elapsed_since(start) < Duration::from_secs(10),
+                "the work was not submitted; {}",
+                draw.removed_reasons()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let clock = StdRuntime;
+    let met = refusing(&[Call::Signal, Call::GetData], || {
+        let start = clock.now();
+        let drawn = draw.draw(&texture, (0, 0), &to, (64, 48), draw.due_from_now());
+        let took = clock.elapsed_since(start);
+        let Err(super::DrawError::Unwaited(why)) = &drawn else {
+            panic!("the draw: {drawn:?}");
+        };
+        assert!(took < super::DEVICE_WAIT, "the draw: unwaited in {took:?}");
+        assert!(
+            why.contains("ID3D11DeviceContext4::Signal") && why.contains("GetData"),
+            "the draw: {why}"
+        );
+        submitted();
+        to.owe_zeros();
+        let start = clock.now();
+        let cleared = draw.zero_owed(&to, draw.due_from_now());
+        let took = clock.elapsed_since(start);
+        assert!(
+            matches!(cleared, Err(super::DrawError::Unwaited(_))),
+            "the clear: {cleared:?}"
+        );
+        assert!(took < super::DEVICE_WAIT, "the clear: unwaited in {took:?}");
+        submitted();
+    });
+    assert!(met >= 4, "refused {met} times");
+}
+
+/// The hold past [`super::DEVICE_WAIT`] the tests' draws are made with: reims-vgpu's
+/// `STALL_HOLD`, 10 s, the hold its draws are made with.
+const HOLD: Duration = Duration::from_secs(10);
+
+/// How long [`a_draw_the_gpu_never_finishes_is_unwaited_at_its_bound`] waits for a draw or a
+/// clear past its bound, [`super::DEVICE_WAIT`] and [`HOLD`] after it, before it takes the wait
+/// for one with no bound.
+const PAST_THE_BOUND: Duration = Duration::from_secs(20);
+
+/// How long the decode's sync before each draw or clear of
+/// [`a_draw_the_gpu_never_finishes_is_unwaited_at_its_bound`] takes, from its frame's first wait.
+const SYNC: Duration = Duration::from_secs(2);
+
+/// The context's signal of the draws' fence held back, so that the fence never reaches the
+/// draws' value, as where the GPU never finishes them: a draw and a clear of the zeros its
+/// targets owe, each of a frame whose first wait came [`SYNC`] before it (its decode's sync
+/// between, a sleep standing in), each wait on the fence's event until the frame's deadline,
+/// [`super::DEVICE_WAIT`] from that first wait, and then [`HOLD`] after it, the hold the draws
+/// were made with, on the clock of the runtime they were made with; and are then
+/// [`super::DrawError::Unwaited`], their caller to end the process, naming the event, 15 s from
+/// the frame's first wait, not a fresh 15 s from the draw's start after its sync; never waiting
+/// for good. A draw after them, signalled, returns as it would have. Run holding the GPU, on the
+/// default adapter.
+#[test]
+#[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
+fn a_draw_the_gpu_never_finishes_is_unwaited_at_its_bound() {
+    let (answers, answered) = std::sync::mpsc::channel();
+    let draws = StdRuntime::thread("the held draws", move || {
+        let draw = PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("the plane draws");
+        let texture = source(false);
+        let to = (draw.targets((64, 48), false))
+            .unwrap_or_else(|why| failed(&draw, "the targets", &why));
+        let clock = StdRuntime;
+        // A frame's first wait, then its decode's sync, then `wait`, given the frame's deadline:
+        // timed from the first wait.
+        let timed =
+            |what: &'static str,
+             wait: &dyn Fn(MonoTime) -> Result<super::Waited, super::DrawError>| {
+                let first = clock.now();
+                std::thread::sleep(SYNC);
+                let answer = wait(first.saturating_add(super::DEVICE_WAIT));
+                answers
+                    .send((what, answer, clock.elapsed_since(first)))
+                    .expect("the test's thread");
+            };
+        let met = refusing(&[Call::HeldSignal], || {
+            timed("the draw", &|due| {
+                draw.draw(&texture, (0, 0), &to, (64, 48), due)
+            });
+            to.owe_zeros();
+            timed("the clear", &|due| draw.zero_owed(&to, due));
+        });
+        assert_eq!(met, 2, "signals held back");
+        timed("a draw after them", &|due| {
+            draw.draw(&texture, (0, 0), &to, (64, 48), due)
+        });
+    })
+    .expect("the draws' thread");
+    let mut draws = Some(draws);
+    let total = super::DEVICE_WAIT + HOLD;
+    for step in ["the draw", "the clear", "a draw after them"] {
+        let (what, answer, took) = match answered.recv_timeout(SYNC + total + PAST_THE_BOUND) {
+            Ok(answered) => answered,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+                "{step}: no answer {PAST_THE_BOUND:?} past its bound, {total:?}, its fence held \
+                 back"
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let ended = draws.take().expect("the draws' thread").join();
+                std::panic::resume_unwind(ended.expect_err("the draws' thread ended early"))
+            }
+        };
+        assert_eq!(what, step);
+        if step == "a draw after them" {
+            assert!(answer.is_ok(), "{what}: {answer:?}");
+            continue;
+        }
+        let Err(super::DrawError::Unwaited(why)) = &answer else {
+            panic!("{what}: {answer:?} in {took:?}");
+        };
+        assert!(why.starts_with("the fence's event"), "{what}: {why}");
+        assert!(
+            took >= total && took < total + SYNC,
+            "{what}: unwaited {took:?} after its frame's first wait, its bound {total:?} from it"
+        );
+    }
+    if let Some(draws) = draws {
+        draws.join().expect("the draws' thread");
+    }
+}
+
+/// How long into a draw's wait [`a_draw_the_gpu_finishes_in_its_hold_returns_held`]'s GPU
+/// finishes it: past [`super::DEVICE_WAIT`], inside [`HOLD`] after it.
+const LATE: Duration = Duration::from_secs(6);
+
+/// The context's signal of the draws' fence held back, and the fence then passed from the CPU
+/// [`LATE`] after the draw began (`super::PlaneDraw`'s `pass_the_fence`), as where the GPU
+/// finishes the draws past [`super::DEVICE_WAIT`]: the draw waits on in the hold the draws were
+/// made with, and returns once the fence passed, its wait said held, never
+/// [`super::DrawError::Unwaited`]. A draw after it returns as it would have. Run holding the GPU,
+/// on the default adapter.
+#[test]
+#[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
+fn a_draw_the_gpu_finishes_in_its_hold_returns_held() {
+    let draw = Arc::new(PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("the plane draws"));
+    let texture = source(false);
+    let to =
+        (draw.targets((64, 48), false)).unwrap_or_else(|why| failed(&draw, "the targets", &why));
+    let clock = StdRuntime;
+    let start = clock.now();
+    let passes = {
+        let draw = Arc::clone(&draw);
+        StdRuntime::thread("the late GPU", move || {
+            std::thread::sleep(LATE);
+            draw.pass_the_fence()
+        })
+        .expect("the late GPU's thread")
+    };
+    let mut drawn = None;
+    let met = refusing(&[Call::HeldSignal], || {
+        drawn = Some(draw.draw(&texture, (0, 0), &to, (64, 48), draw.due_from_now()));
+    });
+    let took = clock.elapsed_since(start);
+    let passed = passes.join().expect("the late GPU");
+    passed.unwrap_or_else(|why| failed(&draw, "the fence's pass", &why));
+    assert_eq!(met, 1, "signals held back");
+    let drawn = drawn.expect("the draw");
+    let held = super::Waited {
+        on: super::WaitedOn::Fence,
+        held: true,
+    };
+    assert!(
+        matches!(drawn, Ok(waited) if waited == held),
+        "the draw: {drawn:?} in {took:?}"
+    );
+    assert!(took > super::DEVICE_WAIT, "the draw: returned in {took:?}");
+    let after = draw.draw(&texture, (0, 0), &to, (64, 48), draw.due_from_now());
+    assert!(
+        matches!(after, Ok(super::Waited { held: false, .. })),
+        "a draw after it: {after:?}"
+    );
+}
+
+/// A wait that polls takes the answer its question gives before [`super::DEVICE_WAIT`] as given
+/// in time, and one it gives only past it, in the hold after it ([`HOLD`]), as held; and is
+/// [`super::DrawError::Unwaited`] once the hold has passed on its runtime's clock with none,
+/// naming what it polled, its question asked again and again meanwhile (module doc, "When a wait
+/// fails").
+#[test]
+fn a_poll_with_no_answer_by_its_bound_is_unwaited() {
+    let clock = Arc::new(VirtualRuntime::default());
+    let bound = super::Bound {
+        runtime: Arc::<VirtualRuntime>::clone(&clock),
+        hold: HOLD,
+    };
+    let deadline = clock.deadline_in(super::DEVICE_WAIT);
+    let in_time = super::poll(&bound, deadline, "a test's question", || Some(Ok(7)));
+    assert!(matches!(in_time, Ok((7, false))), "{in_time:?}");
+    let stop = Arc::new(AtomicBool::new(false));
+    let ticks = {
+        let (clock, stop) = (Arc::clone(&clock), Arc::clone(&stop));
+        StdRuntime::thread("the virtual clock", move || {
+            while !stop.load(Ordering::Acquire) {
+                clock.advance(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .expect("the virtual clock's thread")
+    };
+    let deadline = clock.deadline_in(super::DEVICE_WAIT);
+    let late = deadline.saturating_add(Duration::from_secs(1));
+    let held = super::poll(&bound, deadline, "a test's question", || {
+        (clock.now() >= late).then_some(Ok(8))
+    });
+    let mut looks = 0_u32;
+    let deadline = clock.deadline_in(super::DEVICE_WAIT);
+    let polled = super::poll::<()>(&bound, deadline, "a test's question", || {
+        looks += 1;
+        None
+    });
+    let ended = clock.now();
+    stop.store(true, Ordering::Release);
+    ticks.join().expect("the virtual clock");
+    assert!(matches!(held, Ok((8, true))), "{held:?}");
+    let Err(super::DrawError::Unwaited(why)) = &polled else {
+        panic!("{polled:?}");
+    };
+    assert!(why.starts_with("a test's question"), "{why}");
+    assert!(
+        ended >= deadline.saturating_add(HOLD),
+        "unwaited {:?} short of its hold's end",
+        deadline
+            .saturating_add(HOLD)
+            .saturating_duration_since(ended)
+    );
+    assert!(looks > 1, "asked {looks} times");
+}
+
 const IID_IDXGI_DEVICE: Guid = guid(
     0x54ec_77fa,
     0x1377,
@@ -723,7 +1126,7 @@ fn memory_used(draw: &PlaneDraw) -> u64 {
 fn targets_let_go_give_back_their_memory() {
     const SIZE: (u32, u32) = (3840, 2160);
     let pair = u64::from(SIZE.0 * SIZE.1 + SIZE.0.div_ceil(2) * SIZE.1.div_ceil(2) * 2);
-    let draw = PlaneDraw::new(None).expect("the plane draws");
+    let draw = PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("the plane draws");
     let before = memory_used(&draw);
     let pairs: Vec<PlaneTargets> = (0..16)
         .map(|_| draw.targets(SIZE, false).expect("the targets"))
@@ -764,7 +1167,7 @@ fn targets_let_go_give_back_their_memory() {
 fn pool_textures_let_go_give_back_their_memory() {
     const SIZE: (u32, u32) = (3840, 2160);
     let texture = u64::from(SIZE.0 * SIZE.1 + SIZE.0.div_ceil(2) * SIZE.1.div_ceil(2) * 2);
-    let draw = PlaneDraw::new(None).expect("the plane draws");
+    let draw = PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("the plane draws");
     let to = draw.targets((64, 48), false).expect("the targets");
     let device = Device::new(None).expect("a Direct3D 12 device");
     // A cycle (above): what its textures held above the level it began at, and the level after,
@@ -779,7 +1182,7 @@ fn pool_textures_let_go_give_back_their_memory() {
             })
             .collect();
         for texture in &textures {
-            draw.draw(texture, (0, 0), &to, (64, 48)).expect("the draw");
+            (draw.draw(texture, (0, 0), &to, (64, 48), draw.due_from_now())).expect("the draw");
         }
         let held = memory_used(&draw).saturating_sub(start);
         assert!(
@@ -833,7 +1236,7 @@ fn pool_textures_let_go_give_back_their_memory() {
 #[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
 fn pairs_let_go_together_share_one_flush() {
     const SIZE: (u32, u32) = (3840, 2160);
-    let draw = PlaneDraw::new(None).expect("the plane draws");
+    let draw = PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("the plane draws");
     let before = memory_used(&draw);
     let pairs: Vec<PlaneTargets> = (0..4)
         .map(|_| draw.targets(SIZE, false).expect("the targets"))
@@ -902,11 +1305,11 @@ fn a_plane_draw_let_go_leaves_no_reference_on_the_adapters_device() {
         0,
         "the adapter's Direct3D 12 device, made alone, has no reference but ours"
     );
-    let draw = PlaneDraw::new(None).expect("the plane draws");
+    let draw = PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("the plane draws");
     for ten_bit in [false, true] {
         let texture = source(ten_bit);
         let to = draw.targets((64, 48), ten_bit).expect("the targets");
-        draw.draw(&texture, (0, 0), &to, (64, 48))
+        draw.draw(&texture, (0, 0), &to, (64, 48), draw.due_from_now())
             .expect("the draw");
         drop(to);
         drop(texture);
@@ -946,8 +1349,10 @@ fn a_video_let_go_leaves_no_reference_on_the_adapters_device() {
         "the adapter's Direct3D 12 device, made alone, has no reference but ours"
     );
     let display = Display::open_adapter(None, StdRuntime::shared()).expect("a VA display");
-    let stream = Stream::new(&display);
-    let draw = PlaneDraw::new(None).expect("the plane draws");
+    let Some(stream) = Stream::new(&display) else {
+        return;
+    };
+    let draw = PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("the plane draws");
     let mut decoder = stream.decoder(&display);
     let mut frames = Vec::new();
     for (id, sample) in (0u64..).zip(stream.samples.iter().take(VIDEO_PICTURES)) {
@@ -964,7 +1369,7 @@ fn a_video_let_go_leaves_no_reference_on_the_adapters_device() {
             draw.targets(size, texture.is_10_bit())
                 .expect("the targets")
         });
-        draw.draw(&texture, frame.crop_origin(), to, size)
+        draw.draw(&texture, frame.crop_origin(), to, size, frame.deadline())
             .expect("the draw");
     }
     drop(targets);

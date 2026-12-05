@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::core::fourcc::FourCc;
 use crate::core::runtime::Runtime;
@@ -13,8 +14,9 @@ use crate::paravirt::lists::{self, MotionEstimationAnswer};
 use crate::paravirt::message::{GuestUuid, Message, read_header};
 use crate::paravirt::names::{self, HostMessage};
 use crate::paravirt::plist::{self, Value};
-use crate::paravirt::session::{LentSurface, Link, Session, surface_release};
+use crate::paravirt::session::{Ended, LentSurface, Link, Session, surface_release};
 use crate::paravirt::status::{self, OsStatus};
+use crate::video_delay::{self, Point};
 
 /// A codec the host's decoders decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +92,6 @@ impl Answer {
 /// The host's side: the decoders and encoders the host's video arm runs, the answers the module
 /// doc of [`crate::paravirt`] lists, and the sessions, by UUID, where it has a backend
 /// ([`Host::with_backend`], [`Host::with_encoders`]).
-#[derive(Default)]
 pub struct Host {
     decoders: Vec<Decoder>,
     /// The backend the decoder sessions decode on, and the runtime their threads run on; none
@@ -101,6 +102,16 @@ pub struct Host {
     /// lists no encoder and refuses every encoder create.
     encoder_backend: Option<(Arc<dyn EncoderBackend>, Arc<dyn Runtime>)>,
     sessions: Mutex<HashMap<GuestUuid, Session>>,
+    /// The sessions the device's reset ended whose threads have not been seen to end
+    /// ([`Host::end_sessions`], [`Host::sessions_left`]).
+    ending: Mutex<Vec<Ended>>,
+}
+
+impl Default for Host {
+    /// A host with no decoder or encoder, which opens no session.
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
 }
 
 impl std::fmt::Debug for Host {
@@ -118,7 +129,11 @@ impl Host {
     pub fn new(decoders: Vec<Decoder>) -> Self {
         Self {
             decoders,
-            ..Self::default()
+            backend: None,
+            encoders: Vec::new(),
+            encoder_backend: None,
+            sessions: Mutex::default(),
+            ending: Mutex::default(),
         }
     }
 
@@ -129,26 +144,22 @@ impl Host {
         backend: Arc<dyn Backend>,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
-        Self {
-            decoders,
-            backend: Some((backend, runtime)),
-            ..Self::default()
-        }
+        let mut host = Self::new(decoders);
+        host.backend = Some((backend, runtime));
+        host
     }
 
     /// This host, its encoder list holding `encoders`, each of whose sessions encodes on
     /// `backend`, on a thread of `runtime`'s.
     pub fn with_encoders(
-        self,
+        mut self,
         encoders: Vec<Encoder>,
         backend: Arc<dyn EncoderBackend>,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
-        Self {
-            encoders,
-            encoder_backend: Some((backend, runtime)),
-            ..self
-        }
+        self.encoders = encoders;
+        self.encoder_backend = Some((backend, runtime));
+        self
     }
 
     /// The decoders the list holds.
@@ -163,6 +174,41 @@ impl Host {
         } else {
             &[]
         }
+    }
+
+    /// Ends every session, as `-all` does, for the device's reset: the guest's kext let go of
+    /// every lend at its stop, and the rebooted guest may use the pages a lent surface named.
+    /// Each session sends nothing more, its requests waiting for the guest end at once, and its
+    /// thread carries out no message past the one in hand, letting go of what each lent; its
+    /// UUID is answered as one with no session. [`Self::sessions_left`] waits for the threads.
+    pub fn end_sessions(&self) {
+        // Under `ending`'s lock, so a wait that finds none ending finds none taken but not yet
+        // ending, whichever of the reset's two ends them.
+        let mut ending = self.ending.lock();
+        let ended: Vec<Session> = std::mem::take(&mut *self.sessions.lock())
+            .into_values()
+            .collect();
+        ending.extend(ended.into_iter().map(Session::close));
+    }
+
+    /// Waits up to `within` for the threads of the sessions [`Self::end_sessions`] ended, and
+    /// answers how many have not ended: none once nothing of any of them can write the guest's
+    /// memory, their messages in hand done and their decoders and encoders dropped.
+    pub fn sessions_left(&self, within: Duration) -> usize {
+        let ending = std::mem::take(&mut *self.ending.lock());
+        // A session's thread runs on its backend's runtime; a host with neither opened none.
+        let runtime: &dyn Runtime = match (&self.backend, &self.encoder_backend) {
+            (Some((_, runtime)), _) | (None, Some((_, runtime))) => &**runtime,
+            (None, None) => return 0,
+        };
+        let deadline = runtime.deadline_in(within);
+        let left: Vec<Ended> = (ending.into_iter())
+            .filter(|ended| !ended.wait_until(runtime, deadline))
+            .collect();
+        // With any the other of the reset's two ended meanwhile.
+        let mut ending = self.ending.lock();
+        ending.extend(left);
+        ending.len()
     }
 
     /// [`Self::deliver_lending`] of a message that lends nothing, with no link for sessions.
@@ -275,9 +321,11 @@ impl Host {
                 Err(error) => Answer::status(error.status()),
             },
             // `-all` ends every session, any other close the one of its UUID, where there is
-            // one.
+            // one. Each is closed as the device's reset closes it ([`Session::close`]): the
+            // guest has let go of it, so its requests waiting for the guest end at once, it sends
+            // nothing more, and its thread carries out no message past the one in hand.
             HostMessage::Destroy => {
-                let ended = if header.message_type == FourCc::new(*b"-all") {
+                let ended: Vec<Session> = if header.message_type == FourCc::new(*b"-all") {
                     std::mem::take(&mut *self.sessions.lock())
                         .into_values()
                         .collect()
@@ -286,9 +334,11 @@ impl Host {
                         .lock()
                         .remove(&header.guest_uuid)
                         .into_iter()
-                        .collect::<Vec<_>>()
+                        .collect()
                 };
-                drop(ended);
+                for session in ended {
+                    drop(session.close());
+                }
                 Answer::status(status::NO_ERROR)
             }
             HostMessage::Jpeg => {
@@ -308,7 +358,10 @@ impl Host {
         match decoder::start(uuid, codec, Arc::clone(backend), Arc::clone(runtime), link) {
             Ok(session) => {
                 let replaced = self.sessions.lock().insert(uuid, session);
-                drop(replaced);
+                // The one it replaces is closed, as a close of its UUID closes it.
+                if let Some(replaced) = replaced {
+                    drop(replaced.close());
+                }
                 status::NO_ERROR
             }
             Err(error) => {
@@ -316,6 +369,15 @@ impl Host {
                 status::COULD_NOT_FIND_VIDEO_DECODER
             }
         }
+    }
+}
+
+/// The host's teardown, the device's release, closes each session as the reset does
+/// ([`Host::end_sessions`]): its requests waiting for the guest end at once and it sends nothing
+/// more; nothing waits for its thread.
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.end_sessions();
     }
 }
 
@@ -353,7 +415,10 @@ impl Host {
         match started {
             Ok(session) => {
                 let replaced = self.sessions.lock().insert(uuid, session);
-                drop(replaced);
+                // The one it replaces is closed, as a close of its UUID closes it.
+                if let Some(replaced) = replaced {
+                    drop(replaced.close());
+                }
                 status::NO_ERROR
             }
             Err(error) => {
@@ -368,6 +433,10 @@ impl Host {
 fn let_go(link: Option<&dyn Link>, surfaces: &[Arc<dyn LentSurface>]) {
     if surfaces.is_empty() {
         return;
+    }
+    video_delay::at(Point::Rels).wait();
+    for surface in surfaces {
+        surface.letting_go();
     }
     let ids: Vec<u64> = surfaces.iter().map(|surface| surface.id()).collect();
     if !link.is_some_and(|link| link.send(&surface_release(&ids))) {

@@ -9,8 +9,11 @@
 //!   again, as large as both, for a larger one: a picture's pixels from its first byte, four bytes
 //!   each, in rows of the even width's bytes rounded up to 256 (`TARGET_ALIGNMENT`), so that a
 //!   driver that writes an import's rows of whole alignments alone, from the dma-buf's first byte
-//!   (iHD's, docs/video/bugs.md U26), takes it. It is made as zeros, waited for, before the driver
-//!   first writes it, as `gpu_copy`'s scratch is. No guest message names it and no guest maps it.
+//!   (iHD's, docs/video/bugs.md U26), takes it: its rows' bytes past the crop's pixels are read by
+//!   no one (`PackedTarget::with_padding_unobserved`), so such a driver writes a row whose pixels
+//!   are not whole alignments out to its next one there, inside the pitch. It is made as zeros,
+//!   waited for, before the driver first writes it, as `gpu_copy`'s scratch is. No guest message
+//!   names it and no guest maps it.
 //! - **A picture** is written into the scratch by the driver's video processing
 //!   (`Frame::write_4_4_4_to`), its crop's even width and height from the crop's first pixel,
 //!   through the scratch's memory as [`CacheBytes`]; acquired (`Buffer::external_write_done`);
@@ -21,11 +24,24 @@
 //! - **Refusals** come before anything is written into the surface, and the picture is then read
 //!   back and split by the CPU, the reason logged once a decoder: no buffer over the surface, a
 //!   crop the kernel does not write (`gather::gathers`), the driver's decline of the scratch
-//!   (rows of a width whose bytes are not whole alignments, where it writes those alone; an odd
-//!   size past the decoded picture), and a pass that failed. The device's refusal to make the
+//!   (an odd size past the decoded picture), a pass whose command the platform refused, and the
+//!   platform's refusal of a command of a new scratch's zero fill (`gather::zero_fill`), which
+//!   keeps no scratch, for the next picture to make one again. The device's refusal to make the
 //!   scratch, or to acquire it, ends the route for the decoder ([`Gathered::Ended`],
 //!   [`XyuvGathers::takes_pictures`]), whose later 4:4:4 surfaces are then handed with no buffer
 //!   over them.
+//! - **A pass that fails once submitted** fails the picture ([`Gathered::Failed`]), with no split
+//!   of the CPU's into the surface the GPU may write still. Where its wait returned and it ended
+//!   in an error, the GPU is done with it, and the next picture takes the same scratch
+//!   (`gather::Ungathered::Failed`). Where its wait failed, its scratch, which the GPU may read
+//!   still, is kept out of use while the decoder lives, the next picture making another
+//!   (`gather::Ungathered::Running`). So is the scratch of a driver's write that stalled past
+//!   its deadline, which the driver may finish still (the VA crate's `Error::Stalled`); a write
+//!   that failed otherwise has stopped, and the next picture takes its scratch.
+//! - **One scratch at most is kept out of use** (`video_host::OutOfUse`): at a second pass whose
+//!   wait failed, or a second stalled write, the route ends for the decoder as at the scratch's
+//!   refusal, its picture failing all the same, and its later 4:4:4 surfaces handed with no
+//!   buffer over them, for the CPU's split: counted as [`ENDED_CODE`].
 //!
 //! Each picture written so is counted (`video-pictures-gpu-gathered`, the gatherer's), and each
 //! decoder logs at its end how many went so, and the time from the driver's write to the pass's
@@ -47,8 +63,16 @@ use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
 use reims_vgpu_vulkan::core::raise::OnFault;
 use reims_vgpu_vulkan::core::sync::Mutex;
 
-use super::super::gather::{GatherPipeline, Gatherer, Planar, gathers};
+use super::super::gather::{GatherPipeline, Gatherer, Planar, Ungathered, Unzeroed, gathers};
+use super::super::video_host::OutOfUse;
 use super::{CacheBytes, CacheMemory, CacheOf, NAME, STORAGE_PRIVATE};
+
+/// The code of a VideoToolbox decoder whose 4:4:4 writes by the GPU ended at a second scratch
+/// kept out of use (module doc): a second pass whose wait failed (none on the rt platform:
+/// `video_host::OutOfUse`), or a second driver's write that stalled. A failure path: counted,
+/// its first logged (docs/conventions.md, "Each degradation is logged once per boot, then
+/// counted").
+pub(crate) const ENDED_CODE: &str = "video-xyuv-gathers-ended";
 
 /// A decoder's route for its 4:4:4 pictures by the GPU, where the display's import check passed
 /// XYUV (module doc): the trial's own answer decides. `Err` says why there is none, for the log of
@@ -76,15 +100,23 @@ pub(super) enum Gathered {
     /// Not written, with why, nor any later picture of the decoder: the device refused the
     /// scratch.
     Ended(String),
+    /// Not written, with why: the pass failed once submitted, and the GPU may write the surface
+    /// still (module doc). The picture fails, with no split of the CPU's; at a second pass whose
+    /// wait failed, the route ends too ([`XyuvGathers::takes_pictures`]).
+    Failed(String),
 }
 
 impl Gathered {
-    /// `Ok` where the picture was written, else why not, for the log of the CPU's split.
-    pub(super) fn written(self) -> Result<(), String> {
+    /// `Ok(Ok)` where the picture was written; `Ok(Err)` says why not, for the log of the CPU's
+    /// split; `Err` says why the picture fails.
+    pub(super) fn written(self) -> Result<Result<(), String>, String> {
         match self {
-            Self::Written => Ok(()),
-            Self::Declined(why) => Err(why),
-            Self::Ended(why) => Err(format!("the GPU's writes ended: {why}")),
+            Self::Written => Ok(Ok(())),
+            Self::Declined(why) => Ok(Err(why)),
+            Self::Ended(why) => Ok(Err(format!("the GPU's writes ended: {why}"))),
+            Self::Failed(why) => Err(format!(
+                "the GPU's write of a 4:4:4 picture into its surface: {why}"
+            )),
         }
     }
 }
@@ -111,17 +143,30 @@ struct Scratch<P: Platform> {
 pub(super) struct XyuvGathers<P: Platform> {
     gatherer: Gatherer<P>,
     scratch: Option<Scratch<P>>,
-    /// Scratches whose picture's write failed, which the driver may write still: kept out of use
-    /// while the decoder lives.
-    failed: Vec<Scratch<P>>,
-    /// Why the route ended ([`Gathered::Ended`]), after which it takes no picture.
-    ended: Option<String>,
+    /// The scratch of a picture whose driver's write stalled, which the driver may write still,
+    /// or whose pass's wait failed, which the GPU may read still, kept out of use while the
+    /// decoder lives; and why the route ended ([`Gathered::Ended`]), after which it takes no
+    /// picture: at the scratch's refusal, or at a second such picture (module doc).
+    out_of_use: OutOfUse<Scratch<P>>,
     /// Pictures written, and the time from the driver's write to the pass's end, on `runtime`'s
     /// clock (the video's runtime's).
     gathered: u64,
     runtime: Arc<dyn Runtime>,
     total: Duration,
     longest: Duration,
+}
+
+/// Counts a decoder's XYUV route ended for `why`, a second 4:4:4 picture whose write may run
+/// still ([`ENDED_CODE`]): the first of each kind of `why` logged, the rest at debug
+/// (docs/conventions.md).
+fn route_ended(why: &str) {
+    reims_vgpu_vulkan::answer::count_kind(ENDED_CODE);
+    log::warn!(
+        kind:% = why;
+        "hardware video: {NAME}: a second 4:4:4 picture whose write may run still: a VideoToolbox \
+         decoder's 4:4:4 pictures are split by the CPU from now on ({ENDED_CODE}; the rest are \
+         counted): {why}"
+    );
 }
 
 impl<P: Platform> XyuvGathers<P> {
@@ -131,8 +176,7 @@ impl<P: Platform> XyuvGathers<P> {
         Self {
             gatherer: Gatherer::new(pipeline),
             scratch: None,
-            failed: Vec::new(),
-            ended: None,
+            out_of_use: OutOfUse::new(),
             gathered: 0,
             runtime,
             total: Duration::ZERO,
@@ -141,9 +185,9 @@ impl<P: Platform> XyuvGathers<P> {
     }
 
     /// Whether it takes the decoder's 4:4:4 pictures: until the device refuses its scratch
-    /// ([`Gathered::Ended`]).
+    /// ([`Gathered::Ended`]), or a second scratch would be kept out of use (module doc).
     pub(super) fn takes_pictures(&self) -> bool {
-        self.ended.is_none()
+        self.out_of_use.ended().is_none()
     }
 
     /// Writes `frame`, a 4:4:4 one, into `planes`, the luma and chroma planes of the surface
@@ -157,7 +201,7 @@ impl<P: Platform> XyuvGathers<P> {
         surface: Option<&P::Buffer>,
     ) -> Result<Gathered, VaError> {
         let declined = |why: &str| Ok(Gathered::Declined(why.to_owned()));
-        if let Some(why) = &self.ended {
+        if let Some(why) = self.out_of_use.ended() {
             return Ok(Gathered::Declined(format!("the GPU's writes ended: {why}")));
         }
         let Some(surface) = surface else {
@@ -168,8 +212,10 @@ impl<P: Platform> XyuvGathers<P> {
         }
         let crop = (frame.width(), frame.height());
         let even = (crop.0.next_multiple_of(2), crop.1.next_multiple_of(2));
-        if let Err(why) = self.scratch_for(even) {
-            return Ok(self.end(why));
+        match self.scratch_for(even) {
+            Ok(None) => {}
+            Ok(Some(refused)) => return Ok(Gathered::Declined(refused)),
+            Err(why) => return Ok(self.end(why)),
         }
         let Some(scratch) = self.scratch.as_ref() else {
             return declined("no scratch");
@@ -188,8 +234,9 @@ impl<P: Platform> XyuvGathers<P> {
         let Ok(pitch) = usize::try_from(scratch.pitch) else {
             return declined("a scratch past the address space");
         };
+        // The scratch's rows past the crop's pixels are read by no one.
         let target = match PackedTarget::new(&scratch.bytes, 0, pitch, even) {
-            Ok(target) => target,
+            Ok(target) => target.with_padding_unobserved(),
             Err(why) => return Ok(Gathered::Declined(format!("the scratch's target: {why}"))),
         };
         match frame.write_4_4_4_to(&target, imports) {
@@ -200,7 +247,11 @@ impl<P: Platform> XyuvGathers<P> {
                 )));
             }
             Err(error) => {
-                self.failed.extend(self.scratch.take());
+                // A write past its deadline may still write the scratch; one that failed
+                // otherwise has stopped (`super::work_ended`).
+                if matches!(error, VaError::Stalled(_)) {
+                    self.park(&error.to_string(), false);
+                }
                 return Err(error);
             }
         }
@@ -208,8 +259,19 @@ impl<P: Platform> XyuvGathers<P> {
             return Ok(self.end(format!("the scratch's acquire: {why}")));
         }
         let source = scratch.buffer.clone_ref();
-        if let Err(why) = self.gatherer.gather(&source, surface, &passes) {
-            return Ok(Gathered::Declined(why));
+        match self.gatherer.gather(&source, surface, &passes) {
+            Ok(()) => {}
+            Err(Ungathered::Declined(why)) => return Ok(Gathered::Declined(why)),
+            // The GPU is done with the pass: the next picture takes the scratch.
+            Err(Ungathered::Failed(why)) => return Ok(Gathered::Failed(why)),
+            Err(Ungathered::Running(why)) => {
+                self.park(&why, false);
+                return Ok(Gathered::Failed(why));
+            }
+            Err(Ungathered::Ended(why)) => {
+                self.park(&why, true);
+                return Ok(Gathered::Failed(why));
+            }
         }
         let took = self.runtime.elapsed_since(start);
         self.gathered += 1;
@@ -218,18 +280,35 @@ impl<P: Platform> XyuvGathers<P> {
         Ok(Gathered::Written)
     }
 
+    /// Keeps the scratch out of use for `why`, a pass whose wait failed or a driver's write that
+    /// stalled, either perhaps running still; or, where one is kept already or the gatherer
+    /// `ended`, ends the route, the scratch kept where it lies (module doc), counted
+    /// ([`route_ended`]). An ended route keeps and ends nothing more.
+    fn park(&mut self, why: &str, ended: bool) {
+        if self.out_of_use.ended().is_some() {
+            return;
+        }
+        let parked = match ended {
+            true => Err(self.out_of_use.end(why.to_owned()).to_owned()),
+            false => self.out_of_use.park(&mut self.scratch, why),
+        };
+        if let Err(why) = parked {
+            route_ended(&why);
+        }
+    }
+
     /// Ends the route, for `why` ([`Gathered::Ended`]): its scratches are kept while it lives.
     fn end(&mut self, why: String) -> Gathered {
-        self.ended = Some(why.clone());
-        Gathered::Ended(why)
+        Gathered::Ended(self.out_of_use.end(why).to_owned())
     }
 
     /// Makes the decoder's scratch for a picture of an even `size`, where it has none as large
-    /// (module doc): `Err` says why none is made.
-    fn scratch_for(&mut self, size: (u32, u32)) -> Result<(), String> {
+    /// (module doc): `Ok(Some)` says why the platform refused its zeros, none kept, for the next
+    /// picture's ask to make one again; `Err` says why none is made.
+    fn scratch_for(&mut self, size: (u32, u32)) -> Result<Option<String>, String> {
         let (pitch, rows) = scratch_shape(size);
         if (self.scratch.as_ref()).is_some_and(|s| s.pitch >= pitch && s.rows >= rows) {
-            return Ok(());
+            return Ok(None);
         }
         let (pitch, rows) = match self.scratch.take() {
             Some(kept) => (kept.pitch.max(pitch), kept.rows.max(rows)),
@@ -257,7 +336,11 @@ impl<P: Platform> XyuvGathers<P> {
                 exported.offset
             ));
         }
-        self.gatherer.zero(&buffer, length)?;
+        match self.gatherer.zero(&buffer, length) {
+            Ok(()) => {}
+            Err(Unzeroed::Refused(why)) => return Ok(Some(format!("the scratch's {why}"))),
+            Err(Unzeroed::Failed(why)) => return Err(format!("the scratch's {why}")),
+        }
         let life = MemoryLife::new();
         let bytes = CacheBytes {
             memory: Arc::new(CacheMemory {
@@ -276,7 +359,7 @@ impl<P: Platform> XyuvGathers<P> {
             bytes,
             _life: life,
         });
-        Ok(())
+        Ok(None)
     }
 }
 

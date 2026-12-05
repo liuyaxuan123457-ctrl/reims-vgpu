@@ -30,6 +30,9 @@
 #                   video driver's H.264 and HEVC parameter-set checks and its entry
 #                   points' check (x86_64, under Rosetta, tests/video_h264_tests.cpp,
 #                   tests/video_h265_tests.cpp, tests/video_driver_tests.cpp).
+#                   With ARCH=arm64 the arch's checks run natively instead, over the
+#                   arm64 bundle, as `make -C .. test` runs them on an Apple-silicon Mac
+#                   in BUILD=build/arm64.
 #   make bundle     compile + bundle-link the whole x86_64 loadable bundle, device
 #                   shell included (links clean with -undefined dynamic_lookup; it
 #                   only needs to COMPILE off the guest, not run).
@@ -46,6 +49,9 @@
 #   make upload-probe
 #                   what the CPU's uploads into Managed resources cost at WindowServer's shapes
 #                   (tools/upload_probe.m), build/upload_probe-x86_64; ARCH=arm64 likewise.
+#   make shtex-probe
+#                   a texture shared across processes, drawn in one and read in another
+#                   (tools/shtex_probe.m), build/shtex_probe-x86_64; ARCH=arm64 likewise.
 #   make icb-probe  what the CPU's encodes into indirect command buffers and its writes into
 #                   IOSurfaces cost (tools/icb_probe.m), build/icb_probe-x86_64; ARCH=arm64 likewise.
 #   make encode-probe
@@ -326,6 +332,26 @@ $(STAGE_ATTRIBUTES_LIB): tests/stage_attributes.metal Makefile
 		-o $(BUILD)/stage_attributes.air
 	xcrun -sdk macosx metallib $(BUILD)/stage_attributes.air -o $@
 
+# The shell tests' functions of arguments under function constants (tests/predicated_arguments.metal),
+# built for macOS 26 and Metal 3.0 as the oracle probe that measured them was; never committed.
+PREDICATED_ARGUMENTS_LIB = $(BUILD)/predicated_arguments.metallib
+
+$(PREDICATED_ARGUMENTS_LIB): tests/predicated_arguments.metal Makefile
+	@mkdir -p $(@D)
+	xcrun -sdk macosx metal -c -std=metal3.0 -mmacosx-version-min=26.0 tests/predicated_arguments.metal \
+		-o $(BUILD)/predicated_arguments.air
+	xcrun -sdk macosx metallib $(BUILD)/predicated_arguments.air -o $@
+
+# The shell tests' functions of arguments at locations function constants give
+# (tests/undecided_locations.metal), built for macOS 26 and Metal 3.0; never committed.
+UNDECIDED_LOCATIONS_LIB = $(BUILD)/undecided_locations.metallib
+
+$(UNDECIDED_LOCATIONS_LIB): tests/undecided_locations.metal Makefile
+	@mkdir -p $(@D)
+	xcrun -sdk macosx metal -c -std=metal3.0 -mmacosx-version-min=26.0 tests/undecided_locations.metal \
+		-o $(BUILD)/undecided_locations.air
+	xcrun -sdk macosx metallib $(BUILD)/undecided_locations.air -o $@
+
 # The library of pipeline_reflection_check's c_atomic_texture case, of a language Metal 3.0 has not
 # (tools/oracle/oracle_reflection_31.metal); never committed.
 ORACLE_REFLECTION_31_LIB = $(BUILD)/oracle_reflection_31.metallib
@@ -416,10 +442,12 @@ $(VIDEO_DRIVER_TESTBIN): $(VIDEO_DRIVER_TESTOBJS) tests/video_driver_tests.cpp $
 		-framework IOSurface -framework CoreFoundation -o $@
 
 test: $(SER_TESTBIN) $(AIR_TESTBIN) $(AIR_LIB) $(AIR_OLD_LIB) $(AIR_11_LIB) $(AIR_REFLECTED) $(ORACLE_REFLECTION_LIB) \
-	$(ORACLE_OVERLAP_LIB) $(ORACLE_FNREFLECT_LIB) $(STAGE_ATTRIBUTES_LIB) \
+	$(ORACLE_OVERLAP_LIB) $(ORACLE_FNREFLECT_LIB) $(STAGE_ATTRIBUTES_LIB) $(PREDICATED_ARGUMENTS_LIB) \
+	$(UNDECIDED_LOCATIONS_LIB) \
 	$(SHELL_TESTBIN) $(CI_KERNEL) $(STITCHABLE) $(STITCH_CONSTANTS) $(PATCH_LIB) $(STAGE_IN_ORACLE_LIB) \
 	$(INHERIT_TESTBIN) \
 	$(MEMBERS_TESTBIN) $(VIDEO_TESTBIN) $(VIDEO_H265_TESTBIN) $(VIDEO_DRIVER_TESTBIN) $(BUNDLEBIN)
+	bash tests/bundle_exit_check.sh $(BUNDLEBIN) $(CORE_OBJ_ARCH) $(SHELL_OBJ_ARCH) $(VIDEO_OBJ_ARCH)
 	arch -$(ARCH) $(SER_TESTBIN)
 	RGFX_AIR_ARGUMENTS=$(AIR_LIB) RGFX_AIR_MODULE=$(AIR_MODULE) RGFX_AIR_ARGUMENTS_OLD=$(AIR_OLD_LIB) \
 		RGFX_AIR_ARGUMENTS_11=$(AIR_11_LIB) RGFX_ORACLE_REFLECTION=$(ORACLE_REFLECTION_LIB) \
@@ -430,6 +458,7 @@ test: $(SER_TESTBIN) $(AIR_TESTBIN) $(AIR_LIB) $(AIR_OLD_LIB) $(AIR_11_LIB) $(AI
 		RGFX_PATCH=$(PATCH_LIB) RGFX_ORACLE_OVERLAP=$(ORACLE_OVERLAP_LIB) \
 		RGFX_STAGE_IN_ORACLE=$(STAGE_IN_ORACLE_LIB) RGFX_ORACLE_FNREFLECT=$(ORACLE_FNREFLECT_LIB) \
 		RGFX_STAGE_ATTRIBUTES=$(STAGE_ATTRIBUTES_LIB) RGFX_STAGE_ATTRIBUTES_SRC=tests/stage_attributes.metal \
+		RGFX_PREDICATED_ARGUMENTS=$(PREDICATED_ARGUMENTS_LIB) RGFX_UNDECIDED_LOCATIONS=$(UNDECIDED_LOCATIONS_LIB) \
 		RGFX_ORACLE_FNREFLECT_SRC=tools/oracle/oracle_fnreflect.metal $(SHELL_TESTBIN)
 	arch -$(ARCH) $(INHERIT_TESTBIN) $(BUNDLEBIN)
 	arch -$(ARCH) $(MEMBERS_TESTBIN) $(BUNDLEBIN) tests/protocol_members.txt \
@@ -610,6 +639,19 @@ $(UPLOADBIN): tools/upload_probe.m Makefile
 		-Wall -Wextra -Werror -Wno-unused-parameter tools/upload_probe.m -framework Foundation \
 		-framework Metal -o $@
 
+# --- a texture shared across processes (tools/shtex_probe.m says what each case checks) -----------
+# One binary for ARCH (x86_64, a guest's or an Intel Mac's; ARCH=arm64 for an Apple-silicon Mac),
+# run on a real device, never in `make test`.
+SHTEXBIN = $(BUILD)/shtex_probe-$(ARCH)
+
+shtex-probe: $(SHTEXBIN)
+
+$(SHTEXBIN): tools/shtex_probe.m Makefile
+	@mkdir -p $(@D)
+	xcrun clang -arch $(ARCH) -isysroot $(SDK) -mmacosx-version-min=14.0 -fobjc-arc -O2 \
+		-Wall -Wextra -Werror -Wno-unused-parameter tools/shtex_probe.m -framework Foundation \
+		-framework Metal -framework IOSurface -o $@
+
 # --- the CPU's encodes into indirect command buffers and writes into IOSurfaces (tools/icb_probe.m
 # says what each case measures). One binary for ARCH, run on a real device, never in `make test`.
 ICBBIN = $(BUILD)/icb_probe-$(ARCH)
@@ -702,6 +744,6 @@ $(PIPEREFLECTBIN): tools/pipeline_reflection_check.mm tools/oracle/oracle_walk.h
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all test bundle package sweep bench pipelines res submit-probe upload-probe icb-probe \
+.PHONY: all test bundle package sweep bench pipelines res submit-probe upload-probe shtex-probe icb-probe \
 	encode-probe reflection-check pipeline-reflection-check peer-test peer-test-build clean
 

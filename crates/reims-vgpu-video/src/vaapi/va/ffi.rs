@@ -118,6 +118,9 @@ pub(crate) const VASurfaceAttribMinHeight: VASurfaceAttribType = 4;
 pub(crate) const VASurfaceAttribMaxHeight: VASurfaceAttribType = 5;
 pub(crate) const VASurfaceAttribMemoryType: VASurfaceAttribType = 6;
 pub(crate) const VASurfaceAttribExternalBufferDescriptor: VASurfaceAttribType = 7;
+/// The log2 of the width's alignment in pixels in bits 0 to 3, of the
+/// height's in bits 4 to 7 (va.h, libva 2.21 and later).
+pub(crate) const VASurfaceAttribAlignmentSize: VASurfaceAttribType = 10;
 
 pub(crate) const VA_SURFACE_ATTRIB_SETTABLE: u32 = 0x2;
 
@@ -138,11 +141,12 @@ pub(crate) const VA_EXPORT_SURFACE_COMPOSED_LAYERS: u32 = 0x0008;
 pub(crate) const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 /// `I915_FORMAT_MOD_Y_TILED` (drm_fourcc.h): `fourcc_mod_code(INTEL, 2)`.
 pub(crate) const I915_FORMAT_MOD_Y_TILED: u64 = (0x01 << 56) | 2;
-/// `DRM_FORMAT_NV12`, `DRM_FORMAT_P010` and `DRM_FORMAT_XYUV8888`
-/// (drm_fourcc.h): the same codes as VA's fourccs.
+/// `DRM_FORMAT_NV12`, `DRM_FORMAT_P010`, `DRM_FORMAT_XYUV8888` and
+/// `DRM_FORMAT_Y210` (drm_fourcc.h): the same codes as VA's fourccs.
 pub(crate) const DRM_FORMAT_NV12: u32 = VA_FOURCC_NV12;
 pub(crate) const DRM_FORMAT_P010: u32 = VA_FOURCC_P010;
 pub(crate) const DRM_FORMAT_XYUV8888: u32 = VA_FOURCC_XYUV;
+pub(crate) const DRM_FORMAT_Y210: u32 = VA_FOURCC_Y210;
 
 // VAGenericValueType.
 pub(crate) const VAGenericValueTypeInteger: VAGenericValueType = 1;
@@ -1274,6 +1278,7 @@ mod tests {
             VASurfaceAttribMaxHeight,
             VASurfaceAttribMemoryType,
             VASurfaceAttribExternalBufferDescriptor,
+            VASurfaceAttribAlignmentSize,
             VA_SURFACE_ATTRIB_SETTABLE,
             VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
             VA_EXPORT_SURFACE_READ_ONLY,
@@ -1284,6 +1289,7 @@ mod tests {
             DRM_FORMAT_NV12,
             DRM_FORMAT_P010,
             DRM_FORMAT_XYUV8888,
+            DRM_FORMAT_Y210,
             VAGenericValueTypeInteger,
             VAGenericValueTypePointer,
             VAPictureParameterBufferType,

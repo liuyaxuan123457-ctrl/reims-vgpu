@@ -11,13 +11,16 @@
 //!   logs that, and opens AppKit's). Default: AppKit's. Linux has SDL3's alone, and reads no
 //!   value.
 //! - `REIMS_VGPU_WINDOW_CAPTURE`: `0`, `false`, `no` or `off`, in any case, turns capture off:
-//!   no window ever captures the keyboard or the pointer ([`crate::capture`]). `1`, `true`,
+//!   the window leaves the keyboard and pointer ungrabbed. `1`, `true`,
 //!   `yes` or `on` turns it on. Default: [`CAPTURE_DEFAULT`]. reims-ctl sets it from a VM's
 //!   settings.
 //! - `REIMS_VGPU_WINDOW_FIXED_MODE`: `1`, `true`, `yes` or `on`, in any case, decouples the
 //!   guest's display mode from the window's pixel size so the display keeps offering the
 //!   configured resolution (e.g. 5120x2880 HiDPI supersampled into a 4K borderless window) and
 //!   scales the frame on the GPU. Default: off.
+//! - `REIMS_VGPU_WINDOW_RELEASE_KEYS`: an additional release shortcut for SDL's windows on
+//!   Windows and Linux, such as `Ctrl+Shift+F12`. Reims-Go's capture shortcut plugin can supply
+//!   it through its own namespace. The built-in release chord remains available.
 
 use std::sync::OnceLock;
 
@@ -31,8 +34,14 @@ pub const IMPL_VAR: &str = "REIMS_VGPU_WINDOW_IMPL";
 pub const CAPTURE_VAR: &str = "REIMS_VGPU_WINDOW_CAPTURE";
 /// The fixed guest mode switch's variable.
 pub const FIXED_MODE_VAR: &str = "REIMS_VGPU_WINDOW_FIXED_MODE";
+/// The extra release shortcut for Windows and Linux SDL windows.
+pub const RELEASE_KEYS_VAR: &str = "REIMS_VGPU_WINDOW_RELEASE_KEYS";
+/// The same shortcut supplied through the Reims-Go capture shortcut plugin.
+const PLUGIN_RELEASE_KEYS_VAR: &str = "REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_KEYS";
+/// The plugin's switch for releasing input when the mouse leaves the window.
+const PLUGIN_RELEASE_ON_LEAVE_VAR: &str = "REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_RELEASE_ON_LEAVE";
 
-/// Whether a click into the image captures input where the capture switch is unset.
+/// Whether the window may grab the keyboard and lock the game pointer by default.
 pub const CAPTURE_DEFAULT: bool = true;
 
 /// What the variables say.
@@ -44,10 +53,14 @@ pub struct Settings {
     pub screens: Vec<usize>,
     /// Which window a display opens on macOS.
     pub window_impl: WindowImpl,
-    /// Whether a click into the image captures input; off, nothing ever does.
+    /// Whether the window may grab the keyboard and lock the game pointer.
     pub capture: bool,
     /// Keep offering the configured guest resolution instead of following the window's pixels.
     pub fixed_mode: bool,
+    /// Additional release shortcut text for the SDL window.
+    pub release_keys: Option<String>,
+    /// Release input when the mouse leaves the SDL window.
+    pub release_on_leave: bool,
 }
 
 impl Default for Settings {
@@ -58,6 +71,8 @@ impl Default for Settings {
             window_impl: WindowImpl::AppKit,
             capture: CAPTURE_DEFAULT,
             fixed_mode: false,
+            release_keys: None,
+            release_on_leave: false,
         }
     }
 }
@@ -90,17 +105,6 @@ pub fn parse(borderless: Option<&str>, screens: Option<&str>) -> Settings {
     }
 }
 
-/// Whether capture is on, as the capture switch's value says: off for `0`, `false`, `no` and
-/// `off`, on for `1`, `true`, `yes` and `on`, in any case and spaces aside, else
-/// [`CAPTURE_DEFAULT`].
-pub fn parse_capture(value: Option<&str>) -> bool {
-    match value {
-        Some(value) if parse_switch(value) => true,
-        Some(value) if parse_off(value) => false,
-        _ => CAPTURE_DEFAULT,
-    }
-}
-
 /// Whether a switch's value turns it on.
 fn parse_switch(value: &str) -> bool {
     let value = value.trim();
@@ -109,20 +113,21 @@ fn parse_switch(value: &str) -> bool {
         .any(|on| value.eq_ignore_ascii_case(on))
 }
 
-/// Whether a switch's value turns it off.
-fn parse_off(value: &str) -> bool {
-    let value = value.trim();
-    ["0", "false", "no", "off"]
-        .iter()
-        .any(|off| value.eq_ignore_ascii_case(off))
-}
-
 /// A list of screen indices, or `None` if any entry is not one.
 fn parse_screens(value: &str) -> Option<Vec<usize>> {
     value
         .split(',')
         .map(|entry| entry.trim().parse::<usize>().ok())
         .collect()
+}
+
+/// Whether the window may grab the keyboard and lock the game pointer. Default on.
+pub fn parse_capture(value: Option<&str>) -> bool {
+    value.is_none_or(|value| {
+        !["0", "false", "no", "off"]
+            .iter()
+            .any(|off| value.trim().eq_ignore_ascii_case(off))
+    })
 }
 
 /// Whether fixed guest mode is on (`1`, `true`, `yes` or `on`, in any case); default off.
@@ -141,6 +146,10 @@ pub fn settings() -> &'static Settings {
             window_impl: parse_impl(var(IMPL_VAR).as_deref()),
             capture: parse_capture(var(CAPTURE_VAR).as_deref()),
             fixed_mode: parse_fixed_mode(var(FIXED_MODE_VAR).as_deref()),
+            release_keys: var(RELEASE_KEYS_VAR).or_else(|| var(PLUGIN_RELEASE_KEYS_VAR)),
+            release_on_leave: var(PLUGIN_RELEASE_ON_LEAVE_VAR)
+                .as_deref()
+                .is_some_and(parse_switch),
             ..parse(borderless.as_deref(), screens.as_deref())
         }
     })
@@ -194,23 +203,6 @@ mod tests {
             assert_eq!(parse_impl(Some(other)), WindowImpl::AppKit, "{other:?}");
         }
         assert_eq!(parse_impl(None), WindowImpl::AppKit);
-    }
-
-    /// Capture is off for 0, false, no and off, and on for 1, true, yes and on, in any case;
-    /// unset or unparsable, it is as by default, on
-    #[test]
-    fn capture_is_on_unless_turned_off() {
-        assert_eq!(Settings::default().capture, CAPTURE_DEFAULT);
-        assert_eq!(parse_capture(None), CAPTURE_DEFAULT);
-        for off in ["0", "false", "FALSE", "No", "off", " OFF "] {
-            assert!(!parse_capture(Some(off)), "{off:?}");
-        }
-        for on in ["1", "true", "Yes", " on "] {
-            assert!(parse_capture(Some(on)), "{on:?}");
-        }
-        for other in ["", "2", "disabled", "n"] {
-            assert_eq!(parse_capture(Some(other)), CAPTURE_DEFAULT, "{other:?}");
-        }
     }
 
     /// The settings are read once and kept

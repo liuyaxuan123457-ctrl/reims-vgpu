@@ -371,7 +371,8 @@ NSDictionary<NSString *, id> *gTestStandIns; // the stand-ins themselves, or nil
 
 const Classes &classes()
 {
-	static const Classes c = lookUpClasses(nil);
+	// Never destroyed: a pipeline may be reflected on any thread while the process exits.
+	static const Classes &c = *new Classes(lookUpClasses(nil));
 	return gTestClassSet != nullptr ? *gTestClassSet : c;
 }
 
@@ -1238,11 +1239,26 @@ bool predicateValue(const RgfxAirEntries &module, const std::string &name, const
 }
 
 // `n` as the function's constant `values` specialise it (`spec`: what rgfxAirSpecialise answered,
-// null where the module's code was not read): `kept` false where its predicate leaves it out; its
-// index and count where constants compute them; `unused` too where the specialised code does not
-// use it. False, with `*why`, where a value it needs is not known.
+// null where the module's code was not read; for a function made by name, `byName`, the globals
+// rgfxAirUnspecialisedGlobals answered, and no body): `kept` false where its predicate leaves it
+// out; its index and count where constants compute them; `unused` too where the specialised code
+// does not use it. A predicate is evaluated with each constant the function has no value of
+// unknown, three-valued, as the module's initialisers compute it (RgfxAirArguments.hpp: false &&
+// x is false, true || x true, !x unknown): the argument is kept only where it is true, and left out
+// where it is false or unknown; where the module's code is not read, the predicate is the value of
+// the constant it names, unknown where the function has none. A function made by name knows no
+// constant and no constant's being defined, so it keeps no argument under a predicate of
+// constants; an index constants compute is 0xFFFFFFFF there. False, with `*why`, where an index or
+// a count a specialised function needs is not known.
+// measured (oracle predref, macbook-pro-2019 on macOS 26.7.1, the AMD Radeon Pro 5300M; libraries
+// of the same functions compiled at run time and built for macOS 11 and 26 answer alike): a
+// function's reflectionWithOptions: and its pipelines' reflection leave out an argument under
+// `[[function_constant(k)]]` where the values lack k, and one under !k or k && j (j true) or k || j
+// (j false), and keep one under k || j (j true), `is_function_constant_defined(k) ? k : true` and
+// !k (k false); a function made by name lists none under a predicate, that last one among them,
+// and lists one at `[[buffer(kIndex)]]` at 0xFFFFFFFF.
 bool specialise(RgfxAirNode &n, const RgfxAirSpecialisation *spec, const RgfxAirEntries &module,
-                const RgfxFunctionConstant *values, uint32_t count, bool &kept, NSString *__strong *why)
+                const RgfxFunctionConstant *values, uint32_t count, bool byName, bool &kept, NSString *__strong *why)
 {
 	auto global = [&](uint64_t g, int64_t &v) {
 		if (spec == nullptr)
@@ -1257,13 +1273,10 @@ bool specialise(RgfxAirNode &n, const RgfxAirSpecialisation *spec, const RgfxAir
 	if (n.predicated) {
 		int64_t v = 0;
 		bool on = false;
-		if (global(n.predicateGlobal, v)) {
+		if (global(n.predicateGlobal, v))
 			on = v != 0;
-		} else if (!predicateValue(module, n.predicate, values, count, on)) {
-			*why = [NSString stringWithFormat:@"an argument's predicate %s is no constant of the function's values",
-			                                  n.predicate.c_str()];
-			return false;
-		}
+		else if (!predicateValue(module, n.predicate, values, count, on))
+			on = false; // unknown
 		n.predicated = false;
 		kept = on;
 		if (!kept)
@@ -1271,7 +1284,9 @@ bool specialise(RgfxAirNode &n, const RgfxAirSpecialisation *spec, const RgfxAir
 	}
 	int64_t v = 0;
 	if (n.indexIsGlobal) {
-		if (!global(n.indexGlobal, v) || v < 0 || v > INT32_MAX) {
+		if (byName && !global(n.indexGlobal, v)) {
+			v = static_cast<int64_t>(kNoIndex);
+		} else if (!global(n.indexGlobal, v) || v < 0 || v > INT32_MAX) {
 			*why = @"an argument's binding index is computed from function constants the function has no value of";
 			return false;
 		}
@@ -1286,6 +1301,12 @@ bool specialise(RgfxAirNode &n, const RgfxAirSpecialisation *spec, const RgfxAir
 		n.count = static_cast<uint32_t>(v);
 		n.countIsGlobal = false;
 	}
+	// Used or not (isUsed and isActive) as the reader follows the specialised code. A known
+	// difference, closed and not emulated: where the values give no value of a constant the
+	// function requires, which is undefined in Metal, Metal can answer an argument unused that the
+	// reader answers used (measured: tests/predicated_arguments.metal's v_pred made with kB alone,
+	// its positions, on the AMD Radeon Pro 5300M under macOS 26.7.1); no guest-visible failure
+	// traces to it (RgfxPipelineReflection.h).
 	if (spec != nullptr && spec->bodyRead && n.hasPosition && n.position < spec->used.size() && !spec->used[n.position])
 		n.unused = true;
 	return true;
@@ -1322,7 +1343,7 @@ NSArray *listOf(NSMutableArray *a)
 
 void RgfxPipelineReflectionUseClassesForTests(NSDictionary<NSString *, id> *standIns)
 {
-	static Classes set;
+	static Classes &set = *new Classes(); // never destroyed, as classes()'s
 	if (standIns == nil) {
 		gTestClassSet = nullptr;
 		gTestStandIns = nil;
@@ -1379,8 +1400,9 @@ std::vector<RgfxDescriptorBuffer> RgfxStageInputBuffers(MTLStageInputOutputDescr
 	return out;
 }
 
-NSError *RgfxOverlappingArgumentError(const RgfxAirEntries &module, const RgfxAirEntry &entry,
-                                      const RgfxFunctionConstant *values, uint32_t count)
+NSError *RgfxInvalidLocationError(const RgfxAirEntries &module, const RgfxAirEntry &entry,
+                                  const RgfxFunctionConstant *values, uint32_t count,
+                                  const RgfxFunctionConstant *lacking, uint32_t lackingCount)
 {
 	// Each binding node's table: 0 buffers, 1 threadgroup memory, 2 textures, 3 samplers; -1 for a
 	// node of none (a built-in, a stage input), -2 for one of a table the answer is not known for.
@@ -1416,6 +1438,23 @@ NSError *RgfxOverlappingArgumentError(const RgfxAirEntries &module, const RgfxAi
 		v = it->second;
 		return true;
 	};
+	// And, first where a global the values do not decide is read, with a value for each constant
+	// the values lack: one these decide and the values do not is one the values leave undecided,
+	// where one neither decides is one the reader does not follow.
+	std::map<uint64_t, int64_t> filled;
+	bool filledRun = false;
+	auto undecided = [&](uint64_t g) {
+		if (lackingCount == 0)
+			return false;
+		if (!filledRun) {
+			filledRun = true;
+			std::vector<RgfxFunctionConstant> all(values, values + count);
+			all.insert(all.end(), lacking, lacking + lackingCount);
+			if (!rgfxAirConstantGlobals(module, all.data(), static_cast<uint32_t>(all.size()), filled))
+				filled.clear();
+		}
+		return globals.count(g) == 0 && filled.count(g) != 0;
+	};
 	struct Taken {
 		int table;
 		uint64_t from, to;
@@ -1430,21 +1469,41 @@ NSError *RgfxOverlappingArgumentError(const RgfxAirEntries &module, const RgfxAi
 			return nil;
 		int64_t v = 0;
 		if (n.predicated) {
-			if (!global(n.predicateGlobal, v))
+			if (!global(n.predicateGlobal, v)) {
+				if (undecided(n.predicateGlobal))
+					continue; // left out, as Metal leaves it out
 				return nil;
+			}
 			if (v == 0)
 				continue;
 		}
 		uint64_t index = n.index, length = n.count;
+		bool indexUndecided = false;
 		if (n.indexIsGlobal) {
-			if (!global(n.indexGlobal, v) || v < 0 || v > UINT32_MAX)
+			if (global(n.indexGlobal, v)) {
+				if (v < 0 || v > UINT32_MAX)
+					return nil;
+				index = static_cast<uint64_t>(v);
+			} else if (undecided(n.indexGlobal)) {
+				indexUndecided = true;
+			} else {
 				return nil;
-			index = static_cast<uint64_t>(v);
+			}
 		}
 		if (n.countIsGlobal) {
 			if (!global(n.countGlobal, v) || v < 0 || v > UINT32_MAX)
 				return nil;
 			length = static_cast<uint64_t>(v);
+		}
+		if (indexUndecided) {
+			// Its location printed as its operands are: the index's global by name, and the count.
+			// It takes no location, so it overlaps none after it.
+			if (what == nil)
+				what = [NSMutableString string];
+			[what appendFormat:@"error: %s argument %s has invalid location (<%s,%llu>) in %s\n", kWords[table],
+			                   n.name.c_str(), n.indexGlobalName.c_str(), static_cast<unsigned long long>(length),
+			                   entry.name.c_str()];
+			continue;
 		}
 		if (length == 0)
 			continue;
@@ -1472,7 +1531,7 @@ NSError *RgfxOverlappingArgumentError(const RgfxAirEntries &module, const RgfxAi
 bool RgfxStageReflectionOfEntry(const RgfxAirEntries &module, const RgfxAirEntry &entry,
                                 const RgfxFunctionConstant *values, uint32_t count, NSString *prefix,
                                 const std::vector<RgfxDescriptorBuffer> &buffers, RgfxStageReflection &out,
-                                NSString *__strong *why, bool appleGPU)
+                                NSString *__strong *why, bool appleGPU, bool byName)
 {
 	const Classes &c = classes();
 	if (c.missing != nil) {
@@ -1484,15 +1543,18 @@ bool RgfxStageReflectionOfEntry(const RgfxAirEntries &module, const RgfxAirEntry
 	NSMutableArray *bindings = [NSMutableArray array];
 	NSMutableArray *builtIns = [NSMutableArray array];
 	// The function as its constants' values specialise it: its nodes' indices, counts and
-	// predicates where constants compute them, and which arguments its specialised code uses.
+	// predicates where constants compute them, and which arguments its specialised code uses. A
+	// function made by name is not specialised: its constants' globals are those no constant
+	// decides, and which arguments it uses the AIR's.
 	RgfxAirSpecialisation spec;
-	const bool specialised = rgfxAirSpecialise(module, entry, values, count, spec);
+	const bool specialised = byName ? rgfxAirUnspecialisedGlobals(module, spec.globals)
+	                                : rgfxAirSpecialise(module, entry, values, count, spec);
 	std::vector<RgfxAirNode> nodes;
 	nodes.reserve(entry.arguments.size());
 	for (const RgfxAirNode &n : entry.arguments) {
 		RgfxAirNode s = n;
 		bool kept = true;
-		if (!specialise(s, specialised ? &spec : nullptr, module, values, count, kept, why))
+		if (!specialise(s, specialised ? &spec : nullptr, module, values, count, byName, kept, why))
 			return false;
 		if (kept)
 			nodes.push_back(std::move(s));
@@ -1652,7 +1714,7 @@ bool RgfxSpecialiseStageAttributes(const RgfxAirEntries &module, const RgfxAirEn
 			continue;
 		RgfxAirNode s = n;
 		bool kept = true;
-		if (!specialise(s, specialised ? &spec : nullptr, module, values, count, kept, why))
+		if (!specialise(s, specialised ? &spec : nullptr, module, values, count, false, kept, why))
 			return false;
 		fates[s.index] = Fate{kept, !s.unused};
 	}

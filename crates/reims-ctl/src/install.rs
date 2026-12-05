@@ -31,7 +31,7 @@ pub const INSTALL_SCRIPT: &str = if cfg!(windows) {
     "scripts/install-ctl.sh"
 };
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Install {
     /// The reims-vgpu checkout the install built from, which `update` pulls.
     pub repo: PathBuf,
@@ -54,21 +54,37 @@ fn is_empty(p: &Path) -> bool {
 }
 
 impl Install {
-    /// The data directory's record, else an earlier reims-ctl's in the config directory.
-    pub fn load() -> Option<Install> {
-        let text = std::fs::read_to_string(paths::install_file())
-            .or_else(|_| std::fs::read_to_string(paths::config_install_file()))
-            .ok()?;
-        toml::from_str(&text).ok()
+    /// The data directory's record, else, where it has none, an earlier reims-ctl's in the config
+    /// directory; `None` where neither is there. An error where one is there that this build
+    /// can't read, or can't read as the record: taken for none, the data directory's would give
+    /// the config directory's, an earlier install's, in its place, or no install at all.
+    pub fn load() -> Result<Option<Install>> {
+        for file in [paths::install_file(), paths::config_install_file()] {
+            match std::fs::read_to_string(&file) {
+                Ok(text) => {
+                    let read = toml::from_str(&text).map(Some);
+                    return read.with_context(|| format!("parse {}", file.display()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+            }
+        }
+        Ok(None)
     }
 
-    /// Writes the record into the data directory, and removes an earlier reims-ctl's record in
+    /// Writes the record into the data directory, over its file as it is, keeping what another
+    /// build of reims-ctl wrote there in its place and form ([`crate::record::text_over`]), and
+    /// refused, with the file left as it is, where this build can't read it or keep what it holds
+    /// ([`crate::record::Refused`]). The text goes into a file beside it, renamed over it, so a
+    /// write cut short leaves the record whole. Then it removes an earlier reims-ctl's record in
     /// the config directory where that one named a QEMU build of this data directory: the same
     /// install's, which this replaces. One of another data directory's install stays.
     pub fn save(&self) -> Result<()> {
         let file = paths::install_file();
         std::fs::create_dir_all(file.parent().unwrap())?;
-        std::fs::write(&file, toml::to_string_pretty(self)?)
+        let old = crate::record::old_text(&file)?;
+        let text = crate::record::text_over(self, &file, old.as_deref(), &[])?;
+        crate::record::replace(&file, text.as_bytes())
             .with_context(|| format!("write {}", file.display()))?;
         let old = paths::config_install_file();
         if let Ok(text) = std::fs::read_to_string(&old)
@@ -222,26 +238,44 @@ fn lists_property(out: &str, name: &str) -> bool {
     })
 }
 
-/// What `qemu -smbios type=17,memory_type=26 -version` answered, by binary and its modification
-/// time.
-type SmbiosProbes = HashMap<(PathBuf, Option<std::time::SystemTime>), bool>;
+/// What `qemu -smbios OPTION -version` answered, by binary, its modification time and the option.
+type SmbiosProbes = HashMap<(PathBuf, Option<std::time::SystemTime>, &'static str), bool>;
 
 /// Whether `qemu` takes `-smbios type=17`'s `memory_type`, the memory devices' SMBIOS Memory
-/// Type, which reims-vgpu's QEMU has since vendor/qemu's `0c91b471`. A QEMU without it, upstream's
-/// or one built from an older tree (`REIMS_CTL_QEMU` names any), ends at its start on the option.
-/// QEMU takes its options in order, so it checks `-smbios` and exits with an error before
-/// `-version` prints and exits with 0. Cached per binary, by its path and modification time; false
-/// where QEMU does not run.
+/// Type, which reims-vgpu's QEMU has since vendor/qemu's `0c91b471` ([`smbios_takes`]).
 pub fn smbios_takes_memory_type(qemu: &Path) -> bool {
+    smbios_takes(qemu, "type=17,memory_type=26")
+}
+
+/// Whether `qemu` takes `-smbios type=16`'s `error_correction`, the memory array's SMBIOS Memory
+/// Error Correction, which reims-vgpu's QEMU has since vendor/qemu's `d72b4ac3`
+/// ([`smbios_takes`]).
+pub fn smbios_takes_error_correction(qemu: &Path) -> bool {
+    smbios_takes(qemu, "type=16,error_correction=3")
+}
+
+/// Whether `qemu` takes `-smbios type=17`'s `slots` and `form_factor`, the memory array's empty
+/// slots and its devices' SMBIOS Form Factor, which reims-vgpu's QEMU has since vendor/qemu's
+/// `445170b5` ([`smbios_takes`]).
+pub fn smbios_takes_memory_slots(qemu: &Path) -> bool {
+    smbios_takes(qemu, "type=17,slots=4,form_factor=13")
+}
+
+/// Whether `qemu` takes `-smbios option`. A QEMU without it, upstream's or one built from an
+/// older tree (`REIMS_CTL_QEMU` names any), ends at its start on the option. QEMU takes its
+/// options in order, so it checks `-smbios` and exits with an error before `-version` prints and
+/// exits with 0. Cached per binary and option, by the binary's path and modification time; false
+/// where QEMU does not run.
+fn smbios_takes(qemu: &Path, option: &'static str) -> bool {
     static CACHE: OnceLock<Mutex<SmbiosProbes>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     let mtime = std::fs::metadata(qemu).and_then(|m| m.modified()).ok();
-    let key = (qemu.to_path_buf(), mtime);
+    let key = (qemu.to_path_buf(), mtime, option);
     if let Some(v) = cache.lock().unwrap().get(&key) {
         return *v;
     }
     let takes = std::process::Command::new(qemu)
-        .args(["-smbios", "type=17,memory_type=26", "-version"])
+        .args(["-smbios", option, "-version"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -289,6 +323,22 @@ mod tests {
         script[start..start + len].to_string()
     }
 
+    /// bash, as a shell finds it on PATH: on Windows MSYS2's, which the installer runs in. A
+    /// `Command::new("bash")` there looks in System32 before PATH, and takes WSL's launcher where
+    /// WSL is installed: it ran none of these tests on GitHub's Windows runners, which have WSL
+    /// and no distribution for it (2026-12-03).
+    fn bash() -> std::process::Command {
+        #[cfg(windows)]
+        let program = (std::env::var_os("PATH").iter())
+            .flat_map(std::env::split_paths)
+            .map(|dir| dir.join("bash.exe"))
+            .find(|exe| exe.is_file())
+            .unwrap_or_else(|| "bash".into());
+        #[cfg(not(windows))]
+        let program = "bash";
+        std::process::Command::new(program)
+    }
+
     /// What the prune test runs as a QEMU: this test binary, copied into a build, idling here.
     #[test]
     fn idle_as_a_qemu() {
@@ -314,19 +364,25 @@ mod tests {
         assert!(!lists_property(none, "x-avx512-xstate"));
     }
 
-    /// A QEMU that does not run, or that refuses the probe's options, takes no `memory_type`:
-    /// this test binary stands for one that refuses them, as libtest ends on an option it does
-    /// not know.
+    /// A QEMU that does not run, or that refuses the probe's options, takes neither `memory_type`
+    /// nor `error_correction`: this test binary stands for one that refuses them, as libtest ends
+    /// on an option it does not know.
     #[test]
     fn a_qemu_that_refuses_the_probe_takes_no_memory_type() {
         let missing = std::env::temp_dir().join("reims-ctl-no-such-qemu");
         assert!(!smbios_takes_memory_type(&missing));
+        assert!(!smbios_takes_error_correction(&missing));
         let refuses = std::env::current_exe().unwrap();
         assert!(!smbios_takes_memory_type(&refuses));
+        assert!(!smbios_takes_error_correction(&refuses));
+        assert!(!smbios_takes_memory_slots(&missing));
+        assert!(!smbios_takes_memory_slots(&refuses));
     }
 
     /// A QEMU that takes the probe's options takes `memory_type`: a stand-in that ends with 0
-    /// only when it is asked for `type=17,memory_type=26`, as reims-vgpu's QEMU does.
+    /// only when it is asked for `type=17,memory_type=26`, as reims-vgpu's QEMU does. It refuses
+    /// `type=16,error_correction=3`, as a QEMU built between the two options does, and is said
+    /// not to take that one.
     #[test]
     fn a_qemu_that_takes_the_probe_takes_the_memory_type() {
         let d = std::env::temp_dir().join(format!("reims-ctl-smbios-{}", std::process::id()));
@@ -335,9 +391,46 @@ mod tests {
             &d.join("qemu"),
             "#!/bin/sh\ncase \" $* \" in *\" -smbios type=17,memory_type=26 \"*) exit 0 ;; esac\nexit 1\n",
         );
-        let answer = smbios_takes_memory_type(&takes);
+        let answers = (
+            smbios_takes_memory_type(&takes),
+            smbios_takes_error_correction(&takes),
+        );
         let _ = std::fs::remove_dir_all(&d);
-        assert!(answer, "a QEMU that takes memory_type is said not to");
+        assert_eq!(answers, (true, false), "(memory_type, error_correction)");
+    }
+
+    /// A QEMU that takes `type=16,error_correction=3` takes the memory array's error correction:
+    /// a stand-in that ends with 0 only when asked for it.
+    #[test]
+    fn a_qemu_that_takes_the_probe_takes_the_error_correction() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-smbios16-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let takes = crate::testenv::program(
+            &d.join("qemu"),
+            "#!/bin/sh\ncase \" $* \" in *\" -smbios type=16,error_correction=3 \"*) exit 0 ;; esac\nexit 1\n",
+        );
+        let answer = smbios_takes_error_correction(&takes);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(answer, "a QEMU that takes error_correction is said not to");
+    }
+
+    /// A QEMU that takes `type=17,slots=4,form_factor=13` takes the memory array's slots: a
+    /// stand-in that ends with 0 only when asked for them. It refuses `memory_type`, as no QEMU
+    /// does, and is said not to take that one: each option is asked of QEMU on its own.
+    #[test]
+    fn a_qemu_that_takes_the_probe_takes_the_memory_slots() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-smbios17-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let takes = crate::testenv::program(
+            &d.join("qemu"),
+            "#!/bin/sh\ncase \" $* \" in *\" -smbios type=17,slots=4,form_factor=13 \"*) exit 0 ;; esac\nexit 1\n",
+        );
+        let answers = (
+            smbios_takes_memory_slots(&takes),
+            smbios_takes_memory_type(&takes),
+        );
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(answers, (true, false), "(slots, memory_type)");
     }
 
     /// The installer's prune keeps a build older than the newest three while a QEMU runs from
@@ -403,7 +496,7 @@ mod tests {
             }
         };
         link(builds[4]);
-        let pruned = std::process::Command::new("bash")
+        let pruned = bash()
             .arg("-c")
             .arg(format!("set -euo pipefail\n{functions}prune_qemu \"$1\""))
             .arg("prune")
@@ -474,7 +567,7 @@ mod tests {
             .unwrap();
         link(builds[4]);
         let prune = || {
-            std::process::Command::new("bash")
+            bash()
                 .arg("-c")
                 .arg(format!(
                     "set -euo pipefail\nWINDOWS=1\n{functions}prune_qemu \"$(cygpath -u \"$1\")\""
@@ -520,7 +613,7 @@ mod tests {
         let line = text[at..].lines().nth(1).expect("the configure line");
         assert!(line.contains("\"${CONFIGURE[@]}\""), "{line}");
         let configure = |shell: Option<&str>| {
-            let mut bash = std::process::Command::new("bash");
+            let mut bash = bash();
             bash.arg("-c")
                 .arg(format!(
                     "set -euo pipefail\nBUILD=.\nPC=/dist/lib/pkgconfig\n\
@@ -595,7 +688,7 @@ mod tests {
             "for n in {}; do printf '%s=%s\\n' \"$n\" \"${{!n-}}\"; done\n",
             names.join(" ")
         );
-        let mut bash = std::process::Command::new("bash");
+        let mut bash = bash();
         bash.arg("-c")
             .arg(format!("set -euo pipefail\n{exports}{print}"))
             .env("MSYSTEM", "CLANG64")
@@ -632,7 +725,7 @@ mod tests {
             .iter()
             .map(|f| script_function(&text, f))
             .collect();
-        let out = std::process::Command::new("bash")
+        let out = bash()
             .arg("-c")
             .arg(format!("set -euo pipefail\n{functions}{body}"))
             .current_dir(dir)
@@ -761,7 +854,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("reims-ctl-skip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let out = std::process::Command::new("bash")
+        let out = bash()
             .arg(&script)
             .arg("--skip-qemu")
             .env("XDG_DATA_HOME", root.join("data"))
@@ -836,7 +929,7 @@ mod tests {
         commit("crates/reims-ctl/src/main.rs");
         commit("docs/qemu.md");
         let kept = |build: &str| {
-            let mut bash = std::process::Command::new("bash");
+            let mut bash = bash();
             for v in crate::update::GIT_REPOSITORY_ENV {
                 bash.env_remove(v);
             }
@@ -871,6 +964,128 @@ mod tests {
         );
     }
 
+    /// What the installer says last (its `check_note`): how to check the host with the
+    /// reims-ctl it installed and, where the user's shell won't run that one as reims-ctl, what
+    /// puts the directory it installed into first on PATH, naming that directory. Cargo's home's
+    /// bin is put first by rustup's env file there (`$HOME/.cargo/env`, or CARGO_HOME's);
+    /// CARGO_INSTALL_ROOT's bin by nothing of rustup's, where the installer named the default
+    /// env file all the same. Where the shell runs it first, nothing. On Windows, a new window
+    /// has no CARGO_INSTALL_ROOT's bin on its PATH, so the check runs reims-ctl by its full path.
+    #[test]
+    fn the_installers_path_advice_names_the_directory_it_installed_into() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let functions: String = ["shown", "check_note"]
+            .iter()
+            .map(|f| script_function(&text, f))
+            .collect();
+        // check_note for `bin` in a shell whose PATH was `start`, with `env` and the script's
+        // WINDOWS; what it writes to its standard output and error. Its cygpath writes /c/x/y as
+        // Windows writes it, C:\x\y.
+        let note = |windows: bool, env: &[(&str, &str)], bin: &str, start: &str| {
+            // The script goes to bash on its standard input, not as a `-c` argument: on Windows
+            // an argument passes through the command line's quoting, which MSYS2's bash reads
+            // back otherwise for the quotes in the installer's text.
+            let script = format!(
+                "set -euo pipefail\nwarn() {{ printf 'warning: %s\\n' \"$*\" >&2; }}\n\
+                 cygpath() {{ local p=\"${{2#/c}}\"; printf 'C:%s' \"${{p//\\//\\\\}}\"; }}\n\
+                 {functions}WINDOWS={} START_PATH=\"$1\"\ncheck_note \"$2\"\n",
+                u8::from(windows)
+            );
+            let mut bash = bash();
+            bash.arg("-s")
+                .arg(start)
+                .arg(bin)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .env("HOME", "/home/u")
+                .env_remove("CARGO_HOME")
+                .env_remove("CARGO_INSTALL_ROOT")
+                // On Windows, MSYS2's bash, as the installer runs in.
+                .env("MSYSTEM", "CLANG64")
+                .env("CHERE_INVOKING", "1");
+            for (k, v) in env {
+                bash.env(k, v);
+            }
+            let mut child = bash.spawn().unwrap();
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), script.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{err}");
+            (String::from_utf8(out.stdout).unwrap(), err)
+        };
+        let checked = |bin: &str| format!("Check this host:\n  {bin} doctor\n");
+        let start = "/usr/bin:/bin";
+
+        let bin = "/opt/ctl/bin/reims-ctl";
+        assert_eq!(
+            note(false, &[("CARGO_INSTALL_ROOT", "/opt/ctl")], bin, start),
+            (
+                checked(bin) + "\n",
+                "warning: /opt/ctl/bin, CARGO_INSTALL_ROOT's bin, is not first on your PATH, and \
+                 a new terminal won't put it there: add it in your shell's profile, as with: \
+                 export PATH=\"/opt/ctl/bin:$PATH\"\n"
+                    .to_string()
+            )
+        );
+        let bin = "/home/u/.cargo/bin/reims-ctl";
+        assert_eq!(
+            note(false, &[], bin, start),
+            (
+                checked(bin) + "\n",
+                "warning: /home/u/.cargo/bin is not first on your PATH: open a new terminal, or \
+                 run: . \"$HOME/.cargo/env\"\n"
+                    .to_string()
+            )
+        );
+        let bin = "/opt/cargo/bin/reims-ctl";
+        assert_eq!(
+            note(false, &[("CARGO_HOME", "/opt/cargo")], bin, start),
+            (
+                checked(bin) + "\n",
+                "warning: /opt/cargo/bin is not first on your PATH: open a new terminal, or run: \
+                 . \"/opt/cargo/env\"\n"
+                    .to_string()
+            )
+        );
+        #[cfg(unix)]
+        {
+            let root = std::env::temp_dir().join(format!("reims-ctl-path-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("bin")).unwrap();
+            let ctl = crate::testenv::program(&root.join("bin/reims-ctl"), "#!/bin/sh\n");
+            let (root_s, ctl_s) = (root.to_str().unwrap(), ctl.to_str().unwrap());
+            let first = format!("{root_s}/bin:{start}");
+            let said = note(false, &[("CARGO_INSTALL_ROOT", root_s)], ctl_s, &first);
+            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(said, (checked(ctl_s), String::new()));
+        }
+
+        let window = "Check this host, in a new PowerShell or Windows Terminal window:\n";
+        assert_eq!(
+            note(
+                true,
+                &[("CARGO_INSTALL_ROOT", "C:\\ctl")],
+                "/c/ctl/bin/reims-ctl.exe",
+                start
+            ),
+            (
+                format!("{window}  & 'C:\\ctl\\bin\\reims-ctl.exe' doctor\n\n"),
+                "warning: C:\\ctl\\bin, CARGO_INSTALL_ROOT's bin, is on no PATH rustup set: add \
+                 it to your PATH (Windows' \"Edit environment variables for your account\") to \
+                 run reims-ctl by its name\n"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            note(true, &[], "/c/Users/u/.cargo/bin/reims-ctl.exe", start),
+            (format!("{window}  reims-ctl doctor\n"), String::new())
+        );
+    }
+
     /// The install's record is in the data directory, beside the QEMU builds it names: an
     /// install into a scratch data directory records itself there, and the user's record stays
     /// as it was, an earlier reims-ctl's in the config directory too, which the user's own
@@ -890,23 +1105,98 @@ mod tests {
         std::fs::create_dir_all(old.parent().unwrap()).unwrap();
         std::fs::write(&old, toml::to_string_pretty(&record("aaaaaaa")).unwrap()).unwrap();
         let old_text = std::fs::read(&old).unwrap();
-        assert_eq!(Install::load().unwrap().commit, "aaaaaaa");
+        assert_eq!(Install::load().unwrap().unwrap().commit, "aaaaaaa");
 
         let scratch = env.root.join("scratch");
         env.set("REIMS_CTL_DATA_DIR", &scratch);
         record("bbbbbbb").save().unwrap();
         assert!(scratch.join("install.toml").is_file());
-        assert_eq!(Install::load().unwrap().commit, "bbbbbbb");
+        assert_eq!(Install::load().unwrap().unwrap().commit, "bbbbbbb");
         assert_eq!(std::fs::read(&old).unwrap(), old_text);
 
         env.set("REIMS_CTL_DATA_DIR", &own);
-        assert_eq!(Install::load().unwrap().commit, "aaaaaaa");
+        assert_eq!(Install::load().unwrap().unwrap().commit, "aaaaaaa");
         record("ccccccc").save().unwrap();
         assert!(!old.exists());
         assert!(own.join("install.toml").is_file());
-        assert_eq!(Install::load().unwrap().commit, "ccccccc");
+        assert_eq!(Install::load().unwrap().unwrap().commit, "ccccccc");
         env.set("REIMS_CTL_DATA_DIR", &scratch);
-        assert_eq!(Install::load().unwrap().commit, "bbbbbbb");
+        assert_eq!(Install::load().unwrap().unwrap().commit, "bbbbbbb");
+    }
+
+    /// The install's save over a record this build can't read, as one that isn't UTF-8 or that its
+    /// mode keeps from the user, is refused, naming the file, and leaves the file byte for byte.
+    #[test]
+    fn the_install_s_save_over_a_record_this_build_cannot_read_leaves_it() {
+        let env = crate::testenv::Env::new("unreadable-install-record");
+        let record = Install {
+            repo: env.root.join("repo"),
+            commit: "aaaaaaa".into(),
+            qemu: paths::qemu_root().join("20261118-000000-aaaaaaa"),
+            installed_at: String::new(),
+            shell: PathBuf::new(),
+        };
+        crate::record::assert_unreadable_refused(&paths::install_file(), &|| record.save());
+    }
+
+    /// An install's record this build can't read, one that isn't UTF-8 or that isn't the record,
+    /// is not taken for none: its load is an error naming the file, not an earlier reims-ctl's
+    /// record in the config directory nor no install, and the file is left byte for byte.
+    #[test]
+    fn an_install_record_this_build_cannot_read_is_not_taken_for_none() {
+        let env = crate::testenv::Env::new("unreadable-install-load");
+        let record = Install {
+            repo: env.root.join("repo"),
+            commit: "aaaaaaa".into(),
+            qemu: paths::qemu_root().join("20261118-000000-aaaaaaa"),
+            installed_at: String::new(),
+            shell: PathBuf::new(),
+        };
+        let old = paths::config_install_file();
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, toml::to_string_pretty(&record).unwrap()).unwrap();
+        let file = paths::install_file();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let held: [&[u8]; 2] = [b"commit = \"\xff\"\n", b"commit = 7\n"];
+        for held in held {
+            std::fs::write(&file, held).unwrap();
+            let e = format!("{:#}", Install::load().unwrap_err());
+            assert!(e.contains(&file.display().to_string()), "{e}");
+            assert_eq!(std::fs::read(&file).unwrap(), held);
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(Install::load().unwrap(), Some(record));
+    }
+
+    /// The install's record keeps what a newer reims-ctl wrote into it: a key of its own and a
+    /// table of its own stay as written, byte for byte, as an install records another commit,
+    /// whose line is all that changes.
+    #[test]
+    fn the_install_record_keeps_what_a_newer_build_wrote() {
+        let env = crate::testenv::Env::new("newer-install-record");
+        let record = Install {
+            repo: env.root.join("repo"),
+            commit: "aaaaaaa".into(),
+            qemu: paths::qemu_root().join("20261118-000000-aaaaaaa"),
+            installed_at: "2026-12-03 10:00:00 -0800".into(),
+            shell: PathBuf::new(),
+        };
+        record.save().unwrap();
+        let file = paths::install_file();
+        let ours = std::fs::read_to_string(&file).unwrap();
+        let line = "commit = \"aaaaaaa\"\n";
+        let newer = ours.replacen(line, &format!("{line}channel = \"development\"\n"), 1)
+            + "\n[library]\nmetal2vulkan = \"0123abc\"\n";
+        assert!(newer.contains("channel = "), "{newer}");
+        std::fs::write(&file, &newer).unwrap();
+        let mut i = Install::load().unwrap().unwrap();
+        assert_eq!(i, record);
+        i.commit = "bbbbbbb".into();
+        i.save().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            newer.replacen(line, "commit = \"bbbbbbb\"\n", 1)
+        );
     }
 
     #[test]

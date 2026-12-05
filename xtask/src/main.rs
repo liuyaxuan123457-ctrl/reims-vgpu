@@ -4,7 +4,10 @@
 #![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
 mod dist;
+#[cfg(test)]
+mod handovers;
 mod header;
+mod hooks;
 mod lint;
 mod metallibs;
 mod tools;
@@ -41,6 +44,11 @@ const COMMANDS: &[Command] = &[
         run: header::cmd_header,
     },
     Command {
+        name: "hooks",
+        about: "the video crate's library built for x86-64 Linux with its default features names nothing of its test-only delays (video_delay) and holds no RVG_VIDEO_SEED, and its testkit build names the module",
+        run: hooks::cmd_hooks,
+    },
+    Command {
         name: "dist",
         about: "the library as a plain library in target/dist-vulkan: libreims_vgpu.a and the shared library, reims_vgpu.h and reims-vgpu.pc; --profile <p>, --out DIR, --platform vulkan (the only platform, kept for the builds that name it)",
         run: dist::cmd_dist,
@@ -58,7 +66,7 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "check",
-        about: "paths, testkit, header --check, the records of the prebuilt option ROM and guest kexts (make -C firmware prebuilt-check, make -C guest prebuilt-check), rustfmt, clippy, cargo nextest and the doc-tests; on a Mac, also clippy for x86-64 Linux, links to Homebrew's Vulkan loader and KosmicKrisp in ../lib of each test binary's directory (cargo nextest list), and, where Rosetta runs x86-64 code, core's tests as x86-64; off Windows, clippy for x86-64 Windows",
+        about: "paths, testkit, header --check, the records of the prebuilt option ROM and guest kexts (make -C firmware prebuilt-check, make -C guest prebuilt-check), rustfmt, clippy, hooks, cargo nextest and the doc-tests; on a Mac, also clippy for x86-64 Linux, links to Homebrew's Vulkan loader and KosmicKrisp in ../lib of each test binary's directory (cargo nextest list), and, where Rosetta runs x86-64 code, core's tests as x86-64; off Windows, clippy for x86-64 Windows; --lints runs all but the tests, --tests the tests alone",
         run: cmd_check,
     },
 ];
@@ -336,19 +344,38 @@ fn runs_x86_64() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// The halves of `check` its flags ask for, (its lints, its tests): `--lints` every step but the
+/// tests, `--tests` the tests alone (the test libraries' links on a Mac among them), and neither
+/// flag both. CI runs the two halves in jobs of their own on a Mac, where the whole check outgrew
+/// an hour on GitHub's runner. The two flags together would run nothing and answer ok, so they
+/// are refused.
+fn check_halves(args: &[String]) -> Res<(bool, bool)> {
+    match (flag(args, "--lints"), flag(args, "--tests")) {
+        (true, true) => Err(
+            "--lints and --tests together run nothing: give one of them, or neither for the \
+             whole check"
+                .to_owned(),
+        ),
+        (lints_alone, tests_alone) => Ok((!tests_alone, !lints_alone)),
+    }
+}
+
 fn cmd_check(args: &[String]) -> Res<bool> {
     let mut ok = true;
-    // First, as the cheapest: a path Windows refuses stops every checkout there.
-    ok &= cmd_paths(&[])?;
-    ok &= cmd_testkit(&[])?;
-    ok &= header::cmd_header(&["--check".to_owned()])?;
-    // The option ROM and the guest's kexts reims-ctl carries are built from the tree's sources:
-    // a change to what they are built from (the wire header among them) without them built
-    // again fails here, though the library's checks reach neither (firmware/prebuilt.sh,
-    // guest/tools/prebuilt.py).
-    ok &= make(&["-C", "firmware", "prebuilt-check"])?;
-    ok &= make(&["-C", "guest", "prebuilt-check"])?;
-    if !flag(args, "--no-cargo") {
+    let (lints, tests) = check_halves(args)?;
+    if lints {
+        // First, as the cheapest: a path Windows refuses stops every checkout there.
+        ok &= cmd_paths(&[])?;
+        ok &= cmd_testkit(&[])?;
+        ok &= header::cmd_header(&["--check".to_owned()])?;
+        // The option ROM and the guest's kexts reims-ctl carries are built from the tree's
+        // sources: a change to what they are built from (the wire header among them) without
+        // them built again fails here, though the library's checks reach neither
+        // (firmware/prebuilt.sh, guest/tools/prebuilt.py).
+        ok &= make(&["-C", "firmware", "prebuilt-check"])?;
+        ok &= make(&["-C", "guest", "prebuilt-check"])?;
+    }
+    if !flag(args, "--no-cargo") && lints {
         let features = TESTED_FEATURES;
         ok &= cargo(&["fmt", "--all", "--check"])?;
         let clippy = |more: &[&str], env: &[(&str, &std::path::Path)]| {
@@ -384,6 +411,11 @@ fn cmd_check(args: &[String]) -> Res<bool> {
                 &[],
             )?;
         }
+        // No build but the tests' has the video crate's test-only delays.
+        ok &= hooks::cmd_hooks(&[])?;
+    }
+    if !flag(args, "--no-cargo") && tests {
+        let features = TESTED_FEATURES;
         if cfg!(target_os = "macos") {
             ok &= link_mac_test_libs(features)?;
         }
@@ -426,6 +458,20 @@ fn cmd_check(args: &[String]) -> Res<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--lints` and `--tests` each ask one half of the check and neither asks both, while the
+    /// two together, which would run nothing and answer ok, are refused.
+    #[test]
+    fn check_runs_the_half_each_flag_asks_and_refuses_both() {
+        let halves = |flags: &[&str]| {
+            check_halves(&flags.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(halves(&[]), Ok((true, true)));
+        assert_eq!(halves(&["--lints"]), Ok((true, false)));
+        assert_eq!(halves(&["--tests"]), Ok((false, true)));
+        assert_eq!(halves(&["--no-cargo", "--lints"]), Ok((true, false)));
+        assert!(halves(&["--lints", "--tests"]).is_err());
+    }
 
     /// A target the check type-checks that the toolchain file does not install fails the check
     /// on a host that never added it by hand.

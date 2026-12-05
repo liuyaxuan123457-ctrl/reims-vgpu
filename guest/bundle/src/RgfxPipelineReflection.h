@@ -28,7 +28,11 @@
 //     of a constant or of an expression of them) is left out, one at an index or of a count
 //     constants compute is at that index and of that count, and one the AIR marks
 //     `air.arg_unused`, or the specialised code does not use, is not used (isUsed and isActive
-//     0);
+//     0); a predicate that reads a constant the function has no value of is evaluated with it
+//     unknown, and the argument kept only where the predicate is true all the same (k || true); a
+//     function made by name (newFunctionWithName:, no values) keeps no argument under a predicate,
+//     lists one at an index constants compute at 0xFFFFFFFF, and its uses are the AIR's
+//     (RgfxPipelineReflection.mm's specialise, measured);
 //   - a constant buffer's alignment is 32, a device or threadgroup buffer's its pointee's; on an
 //     Apple GPU (rgfxAppleGPU, the arm64 guest's device) a constant buffer's is its pointee's too,
 //     but at least 4, the M3 Max's answer (tools/pipeline_reflection_check Apple, macOS 27.0.1),
@@ -72,15 +76,21 @@
 // before):
 //   - a function no library of ours made, or whose library kept no bytes (Core Image's link,
 //     stitching), or whose module the reader does not follow;
-//   - an argument at a binding index or of a count function constants compute, or under a
-//     predicate, where the function has no value of a constant it needs, or the module's code is
-//     not one the reader follows;
+//   - an argument at a binding index or of a count function constants compute, where the function
+//     has no value of a constant it needs (a count, made by name), or the module's code is not one
+//     the reader follows;
 //   - a binding, member, built-in or type of a kind no x86 Mac's answer was measured for, a
 //     kernel's imageblock among them on an x86 Mac's device (neither x86 Mac makes a pipeline of
 //     one), and on an Apple GPU's one of an implicit layout (the M3 Max makes no pipeline of it).
 // Where the module's code is not one the reader follows, an argument the AIR marks used whose only
 // reads are in code the function's constants remove is answered used, where Metal answers it
 // unused (it reflects the specialised code).
+// Where the values give no value of a constant the function requires (MTLFunctionConstant's
+// `required`), which is undefined in Metal, an argument's use (isUsed and isActive) is the reader's
+// above and can differ from Metal's (measured: tests/predicated_arguments.metal's v_pred made with
+// kB alone, on the AMD Radeon Pro 5300M under macOS 26.7.1); it is not emulated. Where they give
+// every required constant, an optional one without a value among them (v_dflt's kA, required 0),
+// the uses are Metal's (test_function_reflection_of_predicated_arguments).
 #ifndef RGFX_PIPELINE_REFLECTION_H_
 #define RGFX_PIPELINE_REFLECTION_H_
 
@@ -127,31 +137,44 @@ struct RgfxStageReflection {
 // the `count` function constant values at `values`, the descriptor's `buffers` (in buffer index
 // order) first, named `prefix.0` on: false where they are not made (the file's comment), with
 // `*why` saying why. `appleGPU` asks for an Apple GPU's answers where they differ from an x86
-// Mac's.
+// Mac's; `byName` for a function made by name, which no values specialise (RgfxFunction's
+// rgfxUnspecialised).
 bool RgfxStageReflectionOfEntry(const RgfxAirEntries &module, const RgfxAirEntry &entry,
                                 const RgfxFunctionConstant *_Nullable values, uint32_t count, NSString *prefix,
                                 const std::vector<RgfxDescriptorBuffer> &buffers, RgfxStageReflection &out,
-                                NSString *__strong _Nullable *_Nonnull why, bool appleGPU = false);
+                                NSString *__strong _Nullable *_Nonnull why, bool appleGPU = false,
+                                bool byName = false);
 
 // Metal's refusal of the entry point `entry` of the module `module` (rgfxReadAirEntries) specialised
 // by the `count` function constant values at `values`, where they put two of its present arguments
-// at overlapping locations of one argument table; nil where they put none there, and nil where
-// that is not known. Metal refuses such values where it makes the function, by values or by a
-// descriptor, at once or with a completion handler, the function's specialized name or not
-// (MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, "error: buffer argument b has invalid
-// location (<0,1>) in k_overlap\n"): a line for each argument, in their order, whose location
-// overlaps an earlier present one's in its table, with its own index and count, as `buffer` (a
-// buffer, a constant buffer, an argument buffer, threadgroup memory), `texture` (a texture or an
-// array of them) or `sampler`. A buffer's table is not threadgroup memory's. An argument is
-// present where its predicate is true, used or not, its code dead or not; its index or count may
-// be a function constant's. A kernel's, a vertex function's and a fragment function's alike
-// (measured: tools/oracle/oracle_overlap, the AMD Radeon Pro 5300M and the Intel UHD Graphics 630
-// on macOS 26.7.1 and the M3 Max on macOS 27.0.1, the same answers). Not known, so not
-// refused: a predicate, index or count the module's code does not compute from the values, a
-// buffer whose address space is not stated, and an argument of another table's kind (a function
-// table, an acceleration structure), which the host's compile then refuses.
-NSError *_Nullable RgfxOverlappingArgumentError(const RgfxAirEntries &module, const RgfxAirEntry &entry,
-                                                const RgfxFunctionConstant *_Nullable values, uint32_t count);
+// at overlapping locations of one argument table, or leave a present argument's location undecided;
+// nil where they do neither, and nil where that is not known. `lacking` are the `lackingCount`
+// constants the function declares and the values give no value, each with a value of its type
+// (0): a global the initialisers decide with those and not without is one the values leave
+// undecided. Metal refuses such values where it makes the function, by values or by a descriptor,
+// at once or with a completion handler, the function's specialized name or not
+// (MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, its description alone in the userInfo): a
+// line for each argument, in their order, whose location overlaps an earlier present one's in its
+// table, with its own index and count ("error: buffer argument b has invalid location (<0,1>) in
+// k_overlap\n"), or whose index the values leave undecided, with the name of the global the
+// module's initialiser stores its index in and its count ("error: texture argument ts has invalid
+// location (<_ZL32__metal_implicit_attr_int_expr_2,2>) in k_texarr\n"), such an argument taking no
+// location the others could overlap; as `buffer` (a buffer, a constant buffer, an argument
+// buffer, threadgroup memory), `texture` (a texture or an array of them) or `sampler`. A buffer's
+// table is not threadgroup memory's. An argument is present where its predicate is true, used or
+// not, its code dead or not, and left out where its predicate is false or the values leave it
+// undecided; its index or count may be a function constant's. A kernel's, a vertex function's and
+// a fragment function's alike (measured: tools/oracle/oracle_overlap, the AMD Radeon Pro 5300M and
+// the Intel UHD Graphics 630 on macOS 26.7.1 and the M3 Max on macOS 27.0.1, the same answers; and
+// for undecided locations, a probe of tests/undecided_locations.metal's functions, the 5300M on
+// macOS 26.7.1 and the M3 Max on macOS 27.0.1, the same answers). Not known, so not refused: a
+// predicate, index or count the module's code does not compute from the values, filled or not, a
+// count the values leave undecided (not measured), a buffer whose address space is not stated,
+// and an argument of another table's kind (a function table, an acceleration structure), which
+// the host's compile then refuses.
+NSError *_Nullable RgfxInvalidLocationError(const RgfxAirEntries &module, const RgfxAirEntry &entry,
+                                            const RgfxFunctionConstant *_Nullable values, uint32_t count,
+                                            const RgfxFunctionConstant *_Nullable lacking, uint32_t lackingCount);
 
 // As RgfxStageReflectionOfEntry, of `function`, one of our libraries' (RgfxFunction), with an
 // Apple GPU's answers where its device is one (rgfxAppleGPU); where

@@ -22,7 +22,9 @@
 # format and depth (Main 12, Main 4:2:2 10, Main 4:2:2 12, Main 4:4:4,
 # Main 4:4:4 10 and Main 4:4:4 12) with their render targets and the
 # surfaces the VA crate decodes them into (examples/vaapi-probe), and are
-# refused, naming the driver's profile, where it does not.
+# refused, naming the driver's profile, where it does not. refused.txt and
+# range-extensions.txt name the streams refused on every host and the range
+# extensions' streams beside them.
 #
 # x265's own reconstruction (--recon) is a second reference. ffmpeg n9.0.2's
 # software decode differs from it on some CTB-16 streams with SAO and
@@ -57,10 +59,14 @@ craft=$CARGO_TARGET_DIR/release/examples/hevc-craft
 
 # The range extensions' decoder of a chroma format and depth: the VA
 # profile, its render-target format, the surfaces the VA crate decodes into
-# (its range_extensions_decoder) and the two planes ffmpeg's reference is
-# in, for CHROMA (420, 422, 444) and BITS.
+# (its range_extensions_decoders) and the two planes ffmpeg's reference is
+# in, for CHROMA (420, 422, 444) and BITS. 4:2:0 at 8 and 10 bits is Main
+# 12's P012, as on a driver whose Main 12 decoder makes P012 surfaces alone
+# (iHD's), landed as NV12 and P010.
 rext_decoder() {
   case $1/$2 in
+    420/8) echo "HEVCMain12 YUV420_12 P012 nv12" ;;
+    420/10) echo "HEVCMain12 YUV420_12 P012 p010le" ;;
     420/12) echo "HEVCMain12 YUV420_12 P012 p012le" ;;
     422/8) echo "HEVCMain422_10 YUV422 YUY2 nv16" ;;
     422/10) echo "HEVCMain422_10 YUV422_10 Y210 p210le" ;;
@@ -154,6 +160,11 @@ rext_streams=(
   "main444-720p-fade|1280x720|60|8|444|fade|--preset fast --profile main444-8 --weightp --weightb --bframes 3 --ref 3"
   "main444-1366x766-ctu16|1366x766|30|8|444|testsrc2|--preset fast --profile main444-8 --ctu 16 --bframes 2 --tskip"
   "main12-360p|640x360|10|12|420|testsrc2|--preset fast --profile main12"
+  # The 4:2:0 range extensions at 8 and 10 bits: x265 writes them as Main
+  # Intra and Main 10 Intra, every picture an intra one.
+  "main-intra-360p|640x360|10|8|420|testsrc2|--preset fast --profile main-intra"
+  "main-intra-1366x766-ctu16|1366x766|10|8|420|testsrc2|--preset fast --profile main-intra --ctu 16"
+  "main10-intra-720p-fade|1280x720|20|10|420|fade|--preset fast --profile main10-intra"
   "main12-720p-fade|1280x720|30|12|420|fade|--preset fast --profile main12 --weightp --weightb --bframes 3 --ref 3"
   "main422-8-360p|640x360|10|8|422|testsrc2|--preset fast --profile main422-10 --bframes 3"
   "main422-10-720p|1280x720|30|10|422|testsrc2|--preset fast --profile main422-10 --bframes 3 --ref 3"
@@ -380,9 +391,25 @@ kvazaar_refusals=(
 kvazaar_partial=(
   "kvz-720p-ref15|1280x720|30|testsrc2|--preset fast --gop 0 --ref 15 --level 4.1|9|VA-API takes 8"
 )
+# Beside the streams, for the tests that decode them: the refusals above
+# (lib.sh's `refusals`), and the range extensions' streams, decoded or
+# refused as the driver lists their decoders, a file name a line.
+lines=()
+for entry in "${kvazaar_refusals[@]}"; do
+  IFS='|' read -r name _ _ _ _ why <<<"$entry"
+  lines+=("$name.265|0|$why")
+done
+for entry in "${kvazaar_partial[@]}"; do
+  IFS='|' read -r name _ _ _ _ good why <<<"$entry"
+  lines+=("$name.265|$good|$why")
+done
+refusals "${lines[@]}"
+for entry in "${rext_streams[@]}"; do
+  echo "${entry%%|*}.265"
+done > "$out/range-extensions.txt"
 
 echo "hevc-check on $node, $(date -Is), $(hostname), $(x265 --version 2>&1 | grep -m1 -o 'version [^ ]*'), $(kvazaar --version 2>&1 | head -n1)"
-for csp_bits in 420/12 422/8 422/10 422/12 444/8 444/10 444/12; do
+for csp_bits in 420/8 420/10 420/12 422/8 422/10 422/12 444/8 444/10 444/12; do
   read -r profile rt fourcc _ <<<"$(rext_decoder "${csp_bits%/*}" "${csp_bits#*/}")"
   if rext_listed "${csp_bits%/*}" "${csp_bits#*/}"; then
     echo "     ${csp_bits%/*} at ${csp_bits#*/} bits: the driver lists $profile's decoder of $rt into $fourcc: decoded"

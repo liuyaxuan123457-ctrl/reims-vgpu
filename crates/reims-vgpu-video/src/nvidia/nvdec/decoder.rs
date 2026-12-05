@@ -34,10 +34,55 @@
 //! NVDEC's decoder holds no stream state between pictures (each
 //! `cuvidDecodePicture` names its references), and the decoder that takes
 //! it starts with every surface free. One taken has the same codec, chroma
-//! format, bit depth and size, and surfaces enough; it is reconfigured to a
-//! picture's size as one made would be ([`Decoder::picture_of_size`]), and
-//! is taken on the GPU it was made on, by its context. A
-//! decoder whose work missed its deadline is destroyed, never kept. The
+//! format and bit depth, surfaces enough, and the asked size, or for 4:2:0 at
+//! 8 or 10 bits a size at least the asked one's on each side, with any
+//! surfaces but for VP9 (`takes_larger`, `adds_surfaces`): one of the asked
+//! size first, then a larger one; of each, one with surfaces enough before one
+//! short of them, then the smallest, then the one whose surfaces are nearest
+//! the asked. It is taken on the GPU it was made on, by its context. It is
+//! reconfigured, before its first decode, to the asked size where it was last
+//! set to another, and to the asked surfaces where it has fewer
+//! ([`Made::fit`]), which NVDEC's header documents (`dynlink_nvcuvid.h` of
+//! ffnvcodec-headers 13.1.15.0, lines 505-507: "use cuvidReconfigureDecoder()
+//! to increase the decode surfaces if needed"); one whose reconfiguration
+//! NVDEC refuses is destroyed, and one made. A 400x258
+//! H.264 stream decoded on a kept 1920x1088 decoder left at that size,
+//! reconfigured only to map each picture, read back other pictures than on a
+//! decoder made for it, the first of them different from run to run
+//! (**measured** on an RTX 3090, driver 620.70.06, 2026-12-03, m3-max-83368).
+//! Its pictures are then decoded into its larger surfaces at the asked size,
+//! and into the surfaces added. So a session of a new size after a larger one
+//! of its format makes no decoder, nor a VP9 one where the kept one has
+//! surfaces enough. One that makes one pays
+//! `cuvidCreateDecoder`: 43.3 ms of the 43.4 ms a guest's 400x258 HEVC
+//! thumbnail took in its first session's first decode call, against 0.09-0.10
+//! ms in the sessions after it that took its decoder kept (**measured** on an
+//! RTX 3090, driver 620.70.06, 2026-12-03, m3-max-83275). A kept 1920x1088
+//! H.264 or HEVC decoder taken for 400x264, its reconfiguration included, took
+//! 0.08-0.09 ms, against 18-25 ms for one made in the same process
+//! (**measured**, the same GPU and driver, m3-max-83382). Raised from 2
+//! surfaces to as many as a stream asks, a kept 1024x1024 decoder decoded
+//! H.264, HEVC Main and Main 10 and AV1 streams, each picture held until no
+//! surface was free, to the pictures of a decoder made for them, and was
+//! taken for 400x272 with 8 surfaces in 3.9-4.1 ms, its reconfiguration
+//! included, against 11.6-12.7 ms for one made (**measured**, the same GPU and
+//! driver, m3-max-83708); a VP9 one did not decode its stream's second sample
+//! (`adds_surfaces`). In a guest's boot, a thumbnail's first session, 25.8 s
+//! after the GPU's last work, took a kept 1024x1024 HEVC decoder of 5 surfaces
+//! and raised it to 8 in 11.7 ms, against 42.8-43.4 ms of `cuvidCreateDecoder`
+//! in boots that made it, but its first picture's map then took 31.6 ms,
+//! against under 1 ms after a make; a later session of that boot, 26.7 s after
+//! the last work, on a kept decoder with nothing reconfigured, took 30.4 ms to
+//! land its first picture (**measured**, the same GPU and driver,
+//! m3-max-83913, m3-max-83275, m3-max-83451): after such an idle, a session
+//! that made no decoder paid about 30 ms at its first picture's landing, and
+//! one that made its decoder under 1 ms there. In a process working the GPU
+//! with no such idle, a 400x258 HEVC stream's first picture, from its
+//! decoder's start through its decode and read-back, took 7.1-7.4 ms on a kept
+//! 1024x1024 decoder raised from 5 surfaces, 6.9-7.2 ms on one with surfaces
+//! enough and 14.1-15.0 ms on one made (**measured**, the same GPU and driver,
+//! a probe, m3-max-83971).
+//! A decoder whose work missed its deadline is destroyed, never kept. The
 //! kept decoders hold at most [`KEPT_BYTES`] of decode surfaces between
 //! them, the one kept longest destroyed first past it, and the rest stay for
 //! the process: a decoder costs nothing while kept but its memory.
@@ -83,6 +128,7 @@ use crate::nvidia::cuda::ffi::{CU_MEMORYTYPE_DEVICE, CU_MEMORYTYPE_HOST, CUDA_ME
 use crate::nvidia::cuda::{Gpu, Pinned, Stream};
 use crate::nvidia::error::Error;
 use crate::nvidia::wait::{self, Calls, Unfinished};
+use crate::video_delay::{self, Delay, Point};
 
 /// The call thread's name (ours).
 const CALL_THREAD_NAME: &str = "reims-vgpu-video.nvdec-calls";
@@ -256,21 +302,28 @@ impl Inner {
     /// with the GPU's context pushed.
     fn reconfigure(&self, size: (u32, u32)) -> Result<(), Error> {
         let inner = self;
-        let (width, height) = size;
-        let mut info = ffi::CUVIDRECONFIGUREDECODERINFO::zeroed();
-        info.ulWidth = width;
-        info.ulHeight = height;
-        info.ulTargetWidth = width;
-        info.ulTargetHeight = height;
-        info.ulNumDecodeSurfaces = inner.spec.surfaces;
-        info.display_area.right = i16::try_from(width).unwrap_or(i16::MAX);
-        info.display_area.bottom = i16::try_from(height).unwrap_or(i16::MAX);
+        let mut info = reconfiguration(size, inner.spec.surfaces);
         // SAFETY: a live handle, used under `calls`; the info is live and
         // filled.
         let result =
             unsafe { (inner.nvdec.f.cuvidReconfigureDecoder)(inner.handle(), &raw mut info) };
         inner.gpu.cuda().check("cuvidReconfigureDecoder", result)
     }
+}
+
+/// A reconfiguration to coded and target sizes of `size`, unscaled, with
+/// `surfaces` decode surfaces.
+fn reconfiguration(size: (u32, u32), surfaces: u32) -> ffi::CUVIDRECONFIGUREDECODERINFO {
+    let (width, height) = size;
+    let mut info = ffi::CUVIDRECONFIGUREDECODERINFO::zeroed();
+    info.ulWidth = width;
+    info.ulHeight = height;
+    info.ulTargetWidth = width;
+    info.ulTargetHeight = height;
+    info.ulNumDecodeSurfaces = surfaces;
+    info.display_area.right = i16::try_from(width).unwrap_or(i16::MAX);
+    info.display_area.bottom = i16::try_from(height).unwrap_or(i16::MAX);
+    info
 }
 
 impl Drop for Inner {
@@ -338,6 +391,40 @@ impl Made {
     fn bytes(&self) -> u64 {
         surface_bytes(&self.spec)
     }
+
+    /// Reconfigures a taken kept decoder to `size` and at least `surfaces`
+    /// decode surfaces, where it was last set to another size or has fewer
+    /// (module docs). `Err` where NVDEC refuses it: the caller destroys the
+    /// decoder and makes one, so no picture is decoded on the surfaces it had.
+    ///
+    /// That a reconfiguration may raise the surface count is NVDEC's documented
+    /// behaviour: `dynlink_nvcuvid.h` of ffnvcodec-headers 13.1.15.0, the
+    /// headers the bindings are checked against, says at lines 505-507, of
+    /// `CUVIDPARSERPARAMS::bMemoryOptimize`, "Utilize minimum picIdx from dpb
+    /// to allow memory saving at the decoder layer, use
+    /// cuvidReconfigureDecoder() to increase the decode surfaces if needed
+    /// (perf may get impacted)".
+    fn fit(&mut self, size: (u32, u32), surfaces: u32) -> Result<(), Error> {
+        let surfaces = surfaces.max(self.spec.surfaces);
+        if self.target == size && surfaces == self.spec.surfaces {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if tests::FAIL_RESIZE.swap(false, Ordering::SeqCst) {
+            return Err(Error::Unsupported(
+                "a reconfiguration the test fails".into(),
+            ));
+        }
+        let _current = self.gpu.push()?;
+        let mut info = reconfiguration(size, surfaces);
+        // SAFETY: a handle no decoder holds, as it was taken from the kept
+        // ones; the info is live and filled.
+        let result = unsafe { (self.nvdec.f.cuvidReconfigureDecoder)(self.handle, &raw mut info) };
+        self.gpu.cuda().check("cuvidReconfigureDecoder", result)?;
+        self.target = size;
+        self.spec.surfaces = surfaces;
+        Ok(())
+    }
 }
 
 /// The decoders kept for the next decoder of their shape (module docs), the
@@ -348,9 +435,22 @@ static KEPT: Mutex<Vec<Made>> = Mutex::new(Vec::new());
 /// 10-bit HEVC decoders of 9 surfaces (224 MiB each), or four at 8 bits.
 pub(crate) const KEPT_BYTES: u64 = 512 << 20;
 
-/// Decoders taken from the kept ones and made, process-wide, for the tests.
+/// Decoders taken from the kept ones, process-wide, for the tests.
 #[cfg(test)]
 pub(crate) static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Decoders made (`cuvidCreateDecoder`), process-wide, for the tests.
+#[cfg(test)]
+pub(crate) static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Destroys every kept decoder, for a test that starts from none.
+#[cfg(test)]
+pub(crate) fn destroy_kept() {
+    let kept: Vec<Made> = KEPT.lock().drain(..).collect();
+    for made in kept {
+        made.destroy();
+    }
+}
 
 /// The bytes of `spec`'s decode surfaces: 4:2:0's, 4:2:2's or 4:4:4's samples, at one byte
 /// a sample, two past 8 bits.
@@ -367,22 +467,64 @@ fn surface_bytes(spec: &DecoderSpec) -> u64 {
 }
 
 /// Whether a kept decoder of `kept` serves `want`, its surfaces clamped as
-/// a made one's would be: the same codec, chroma format, bit depth and size,
-/// and surfaces enough.
+/// a made one's would be: the same codec, chroma format and bit depth, and its
+/// size with surfaces enough, or where `want` takes a larger one
+/// ([`takes_larger`]) a size at least `want`'s on each side with surfaces
+/// enough, or with any where it takes one with fewer ([`adds_surfaces`]), as
+/// many more as it lacks added as it is taken ([`Made::fit`]).
 fn serves(kept: &DecoderSpec, want: &DecoderSpec) -> bool {
+    let enough = kept.surfaces >= want.surfaces.clamp(1, MAX_SURFACES);
+    let fits = if takes_larger(want) {
+        kept.width >= want.width && kept.height >= want.height && (enough || adds_surfaces(want))
+    } else {
+        (kept.width, kept.height) == (want.width, want.height) && enough
+    };
     kept.codec == want.codec
         && kept.chroma == want.chroma
         && kept.bit_depth == want.bit_depth
-        && (kept.width, kept.height) == (want.width, want.height)
-        && kept.surfaces >= want.surfaces.clamp(1, MAX_SURFACES)
+        && fits
 }
 
-/// Of `kept`, the one to take for `want`: the fewest surfaces that serve it,
-/// the one kept longest among those.
+/// Whether a decoder of `spec` takes a larger kept one: 4:2:0 at 8 or 10 bits,
+/// the formats whose pictures the hardware tests decode on a taken larger
+/// decoder to their streams' own (H.264, HEVC Main and Main 10, VP9 profiles 0
+/// and 2, AV1 Main). The others, monochrome, 4:2:2, 4:4:4 and 12 bits, take one
+/// of their own size with surfaces enough alone (docs/video/bugs.md, D32).
+fn takes_larger(spec: &DecoderSpec) -> bool {
+    spec.chroma == ChromaFormat::Yuv420 && matches!(spec.bit_depth, 8 | 10)
+}
+
+/// Whether a decoder of `spec` takes a kept one with fewer surfaces than it
+/// asks, which is given as many more as it lacks ([`Made::fit`]): the formats
+/// that take a larger one ([`takes_larger`]) but VP9, the ones whose streams
+/// the hardware tests decode on a kept decoder given more surfaces to a made
+/// one's pictures (H.264, HEVC Main and Main 10, AV1 Main). A kept 1024x1024
+/// VP9 decoder made with 2 surfaces, reconfigured to a 640x360 libvpx stream
+/// and the 11 surfaces its decoder asks, `cuvidReconfigureDecoder` returning
+/// success, did not decode the stream's second sample, a superframe whose two
+/// frames take surfaces 1 and 2: `cuvidDecodePicture` answered
+/// `CUDA_ERROR_INVALID_VALUE`, where a decoder made for the stream decodes it
+/// (**measured** on an RTX 3090, driver 620.70.06, 2026-12-03, m3-max-83719;
+/// docs/video/bugs.md, D32).
+fn adds_surfaces(spec: &DecoderSpec) -> bool {
+    takes_larger(spec) && spec.codec != NvdecCodec::Vp9
+}
+
+/// Of `kept`, the one to take for `want`: one of its size first, then the
+/// smallest larger one that serves it, so that a larger one stays for a larger
+/// stream; among those, one with surfaces enough before one short of them,
+/// then the one whose surfaces are nearest the asked, then the one kept
+/// longest.
 fn pick(kept: impl Iterator<Item = DecoderSpec>, want: &DecoderSpec) -> Option<usize> {
     kept.enumerate()
         .filter(|(_, spec)| serves(spec, want))
-        .min_by_key(|(i, spec)| (spec.surfaces, *i))
+        .min_by_key(|(i, spec)| {
+            let larger = (spec.width, spec.height) != (want.width, want.height);
+            let asked = want.surfaces.clamp(1, MAX_SURFACES);
+            let area = u64::from(spec.width) * u64::from(spec.height);
+            let short = spec.surfaces < asked;
+            (larger, short, area, spec.surfaces.abs_diff(asked), *i)
+        })
         .map(|(i, _)| i)
 }
 
@@ -417,38 +559,41 @@ fn keep(made: Made) {
 /// context, which the kept decoder's own GPU keeps retained.
 fn take_kept(gpu: &Gpu, spec: &DecoderSpec) -> Option<Made> {
     let mut kept = KEPT.lock();
-    let on_gpu = |made: &Made| made.gpu.context() == gpu.context();
-    let at = pick(
-        kept.iter().map(|made| {
-            if on_gpu(made) {
-                made.spec
-            } else {
-                DecoderSpec {
-                    surfaces: 0,
-                    ..made.spec
-                }
-            }
-        }),
+    let at = pick_on_gpu(
+        (kept.iter()).map(|made| (made.gpu.context() == gpu.context(), made.spec)),
         spec,
     )?;
     Some(kept.remove(at))
 }
 
+/// Of `kept`, each with whether it was made on the asked GPU, the one to take
+/// for `want` ([`pick`]) of those made on it: one made on another GPU is never
+/// taken, whatever its size and surfaces.
+fn pick_on_gpu(
+    kept: impl Iterator<Item = (bool, DecoderSpec)>,
+    want: &DecoderSpec,
+) -> Option<usize> {
+    let on_gpu: Vec<(usize, DecoderSpec)> = (kept.enumerate())
+        .filter_map(|(i, (on, spec))| on.then_some((i, spec)))
+        .collect();
+    pick(on_gpu.iter().map(|&(_, spec)| spec), want).map(|at| on_gpu[at].0)
+}
+
 /// An NVDEC decoder.
 pub(crate) struct Decoder {
     inner: Arc<Inner>,
+    /// The size it was asked for, its pictures': its surfaces' where it was
+    /// made, no larger where it was taken kept.
+    size: (u32, u32),
 }
 
 impl Decoder {
     /// A decoder on `gpu` for `spec`, once NVDEC says it decodes it: the
     /// codec at the chroma format and the bit depth, within its sizes and
-    /// macroblock count, into the output format of both.
+    /// macroblock count, into the output format of both. A kept one is taken
+    /// only then, so a size NVDEC refuses is refused as before, though a larger
+    /// kept decoder would hold it.
     pub(crate) fn new(gpu: Arc<Gpu>, spec: &DecoderSpec) -> Result<Self, Error> {
-        if let Some(made) = take_kept(&gpu, spec) {
-            #[cfg(test)]
-            TAKEN.fetch_add(1, Ordering::Relaxed);
-            return Ok(Self::of(made));
-        }
         let nvdec = Nvdec::get()?;
         let caps = decode_capabilities(&gpu, spec.codec, spec.chroma, spec.bit_depth)?;
         if !caps.supported {
@@ -496,6 +641,25 @@ impl Decoder {
                 spec.codec, spec.bit_depth, caps.output_formats
             )));
         }
+        if let Some(mut made) = take_kept(&gpu, spec) {
+            let size = (spec.width, spec.height);
+            // To the asked size, and to the asked surfaces where it has fewer,
+            // as `dynlink_nvcuvid.h` of ffnvcodec-headers 13.1.15.0 documents
+            // at lines 505-507 (quoted at `Made::fit`); refused, it is
+            // destroyed and one made below with the asked surfaces.
+            match made.fit(size, spec.surfaces.clamp(1, MAX_SURFACES)) {
+                Ok(()) => {
+                    #[cfg(test)]
+                    TAKEN.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Self::of(made, size));
+                }
+                Err(e) => {
+                    // Destroyed, never kept again; one is made.
+                    log::warn!(kind:% = e; "a kept NVDEC decoder is not reconfigured: {e}");
+                    made.destroy();
+                }
+            }
+        }
         let surfaces = spec.surfaces.clamp(1, MAX_SURFACES);
         let width = c_ulong::from(spec.width);
         let height = c_ulong::from(spec.height);
@@ -525,19 +689,26 @@ impl Decoder {
             let result = unsafe { (nvdec.f.cuvidCreateDecoder)(&raw mut handle, &raw mut info) };
             gpu.cuda().check("cuvidCreateDecoder", result)?;
         }
-        Ok(Self::of(Made {
-            gpu,
-            nvdec,
-            spec: DecoderSpec { surfaces, ..*spec },
-            output,
-            target: (spec.width, spec.height),
-            handle,
-            stream,
-        }))
+        #[cfg(test)]
+        MADE.fetch_add(1, Ordering::Relaxed);
+        let size = (spec.width, spec.height);
+        Ok(Self::of(
+            Made {
+                gpu,
+                nvdec,
+                spec: DecoderSpec { surfaces, ..*spec },
+                output,
+                target: size,
+                handle,
+                stream,
+            },
+            size,
+        ))
     }
 
-    /// The decoder over `made`, made or kept: every surface free.
-    fn of(made: Made) -> Self {
+    /// The decoder over `made`, made or kept, for pictures of `size`, no
+    /// larger than its surfaces: every surface free.
+    fn of(made: Made, size: (u32, u32)) -> Self {
         let Made {
             gpu,
             nvdec,
@@ -564,21 +735,23 @@ impl Decoder {
                 #[cfg(test)]
                 in_flight: AtomicBool::new(false),
             }),
+            size,
         }
     }
 
-    /// The size every surface has: the spec's.
+    /// The size it was asked for, its pictures': no larger than its
+    /// surfaces', which are a kept decoder's where it took one.
     pub(crate) fn size(&self) -> (u32, u32) {
-        (self.inner.spec.width, self.inner.spec.height)
+        self.size
     }
 
-    /// A free surface for a new picture of the spec's size.
+    /// A free surface for a new picture of the asked size.
     pub(crate) fn picture(&self) -> Result<Picture, Error> {
         self.picture_of_size(self.size())
     }
 
     /// A free surface for a new picture mapped at `size`, no larger than
-    /// the spec's. NVDEC decodes it at its own size into the surface, and scales it to
+    /// its surfaces'. NVDEC decodes it at its own size into the surface, and scales it to
     /// the decoder's target size when it is mapped, so it is mapped with
     /// the decoder reconfigured to `size` ([`Picture::read_back`]).
     pub(crate) fn picture_of_size(&self, size: (u32, u32)) -> Result<Picture, Error> {
@@ -997,7 +1170,7 @@ impl Picture {
         // `with_mapped` has waited for the copies, or the memory is kept
         // with them where they are not done by its deadline (below).
         let mapped = unsafe {
-            self.with_mapped(crop, deadline, on_failed, |mapped| {
+            self.with_mapped(crop, (deadline, Delay::none()), on_failed, |mapped| {
                 let mut planes = Vec::with_capacity(mapped.rows.len());
                 let mut offset = 0;
                 for (&row_bytes, &rows) in mapped.row_bytes.iter().zip(&mapped.rows) {
@@ -1081,10 +1254,12 @@ impl Picture {
                 self.plane_count()
             ))));
         }
+        // A test's slow device ([`Point::WriteWait`]): none in any other build.
+        let delay = video_delay::at(Point::WriteWait);
         // SAFETY: the caller's destinations, registered with CUDA, which
         // `written` keeps, as the function's contract says.
         let mapped = unsafe {
-            self.with_mapped(crop, deadline, on_failed, |mapped| {
+            self.with_mapped(crop, (deadline, delay), on_failed, |mapped| {
                 let copies = Copies {
                     planes: mapped.planes(destinations),
                     pageable: false,
@@ -1131,7 +1306,7 @@ impl Picture {
     unsafe fn with_mapped<T>(
         &self,
         crop: Crop,
-        deadline: &wait::Deadline,
+        (deadline, delay): (&wait::Deadline, Delay),
         on_failed: OnFailed,
         plan: impl FnOnce(&Mapped) -> (Copies, T),
     ) -> Result<Result<T, Error>, Missed> {
@@ -1153,7 +1328,7 @@ impl Picture {
             }
         });
         let Some(status) = status else {
-            return Err(self.stalled(Waiting::Decode, None));
+            return Err(self.stalled(Waiting::Decode, None, Delay::none()));
         };
         if let Some(failed) = after_status(status?, on_failed)? {
             self.copied_failed.store(failed, Ordering::Release);
@@ -1191,7 +1366,8 @@ impl Picture {
                         "the decoder's call thread made no copy".to_owned(),
                     )),
                     Err(Unanswered::TimedOut) => {
-                        return Err(self.stalled(Waiting::Copies(copying), Some(frame.forget())));
+                        let mapped = Some(frame.forget());
+                        return Err(self.stalled(Waiting::Copies(copying), mapped, delay));
                     }
                 }
             }
@@ -1204,12 +1380,13 @@ impl Picture {
         // Whatever was queued, before a copy failed too, is waited for
         // before the frame is unmapped.
         let done = wait::poll(deadline, || match inner.stream().is_done() {
+            _ if delay.holds() => None,
             Ok(false) => None,
             Ok(true) => Some(Ok(())),
             Err(error) => Some(Err(error)),
         });
         let Some(done) = done else {
-            return Err(self.stalled(Waiting::Stream, Some(frame.forget())));
+            return Err(self.stalled(Waiting::Stream, Some(frame.forget()), delay));
         };
         let unmapped = frame.unmap();
         let copied = copied.and(done).map(|()| planned);
@@ -1220,13 +1397,14 @@ impl Picture {
     /// The picture's work, not done by its deadline: the decoder fails each
     /// later call at once, and what the work may still write is to be kept
     /// with it ([`UnfinishedPicture`]): the picture's surface, the decoder's
-    /// handle and the frame, where it is `mapped` at that address.
-    fn stalled(&self, waiting: Waiting, mapped: Option<c_ulonglong>) -> Missed {
+    /// handle and the frame, where it is `mapped` at that address; done no earlier than `delay`.
+    fn stalled(&self, waiting: Waiting, mapped: Option<c_ulonglong>, delay: Delay) -> Missed {
         self.inner.stall();
         Missed::Stalled(Box::new(UnfinishedPicture {
             kept: Vec::new(),
             mapped,
             waiting,
+            delay,
             index: self.index,
             _surface: Arc::clone(&self.hold),
             inner: Arc::clone(&self.inner),
@@ -1313,6 +1491,8 @@ pub(crate) struct UnfinishedPicture {
     /// Where the frame is mapped, for copies still queued.
     mapped: Option<c_ulonglong>,
     waiting: Waiting,
+    /// Before which the work is not done: a test's slow device ([`Point::WriteWait`]).
+    delay: Delay,
     index: c_int,
     /// The picture's surface, which no new picture takes meanwhile.
     _surface: Arc<SurfaceHold>,
@@ -1350,6 +1530,9 @@ impl Unfinished for UnfinishedPicture {
     /// touched; never while an answer is an error, which says nothing of
     /// the GPU's writes.
     fn finished(&mut self) -> bool {
+        if self.delay.holds() {
+            return false;
+        }
         if let Waiting::Copies(copying) = &self.waiting {
             if !wait::returned(copying) {
                 return false;
@@ -1781,6 +1964,9 @@ pub(crate) mod tests {
     /// stream (`Inner::touch`).
     pub(crate) static TOUCHED_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
+    /// Set, the next taken kept decoder's reconfiguration fails, once.
+    pub(crate) static FAIL_RESIZE: AtomicBool = AtomicBool::new(false);
+
     /// Queues the test's work on `stream`, where it set any.
     pub(super) fn before_map(stream: CUstream) {
         if let Some(work) = BEFORE_MAP.with_borrow_mut(Option::take) {
@@ -2044,21 +2230,28 @@ pub(crate) mod tests {
         }
     }
 
-    /// A kept decoder serves a new one of its codec, chroma format, bit depth and size whose
-    /// surfaces, clamped as a made one's are, it has, and no other.
+    /// A kept decoder serves a new one of its codec, chroma format and bit depth, no larger on
+    /// either side, whose surfaces, clamped as a made one's are, it has, and no other.
     #[test]
-    fn a_kept_decoder_serves_only_its_shape_with_surfaces_enough() {
+    fn a_kept_decoder_serves_its_shape_or_a_smaller_one_with_surfaces_enough() {
         let kept = hevc_4k(10, 9);
         assert!(serves(&kept, &hevc_4k(10, 9)));
         assert!(serves(&kept, &hevc_4k(10, 8)), "fewer surfaces");
         assert!(serves(&kept, &hevc_4k(10, 0)), "none asked: one, clamped");
-        assert!(!serves(&kept, &hevc_4k(10, 10)), "more surfaces");
+        assert!(serves(&kept, &hevc_4k(10, 10)), "more surfaces, added");
         assert!(!serves(&kept, &hevc_4k(8, 9)), "another bit depth");
-        let (mut narrower, mut h264, mut monochrome) = (kept, kept, kept);
+        let (mut narrower, mut thumbnail, mut wider, mut taller) = (kept, kept, kept, kept);
         narrower.width = 1920;
+        (thumbnail.width, thumbnail.height) = (400, 264);
+        wider.width = 4096;
+        taller.height = 2176;
+        assert!(serves(&kept, &narrower), "a narrower size");
+        assert!(serves(&kept, &thumbnail), "a smaller size");
+        assert!(!serves(&kept, &wider), "a wider size");
+        assert!(!serves(&kept, &taller), "a taller size");
+        let (mut h264, mut monochrome) = (kept, kept);
         h264.codec = NvdecCodec::H264;
         monochrome.chroma = ChromaFormat::Monochrome;
-        assert!(!serves(&kept, &narrower), "another size");
         assert!(!serves(&kept, &h264), "another codec");
         assert!(!serves(&kept, &monochrome), "another chroma format");
         let most = hevc_4k(8, MAX_SURFACES);
@@ -2068,10 +2261,73 @@ pub(crate) mod tests {
         );
     }
 
-    /// Of the kept decoders that serve a new one, the one with the fewest surfaces is taken, the
-    /// one kept longest among equals; none where none serves.
+    /// A VP9 decoder takes a kept one, of its size or larger, only with surfaces enough
+    /// (`adds_surfaces`); H.264, HEVC and AV1 at 4:2:0 take one short of them too.
     #[test]
-    fn the_kept_decoder_taken_has_the_fewest_surfaces_that_serve() {
+    fn vp9_takes_no_kept_decoder_short_of_surfaces() {
+        let vp9 = |surfaces| DecoderSpec {
+            codec: NvdecCodec::Vp9,
+            ..hevc_4k(8, surfaces)
+        };
+        let smaller = |spec: DecoderSpec| DecoderSpec {
+            width: 1920,
+            height: 1088,
+            ..spec
+        };
+        let kept = vp9(9);
+        assert!(serves(&kept, &vp9(9)));
+        assert!(!serves(&kept, &vp9(10)), "more surfaces");
+        assert!(serves(&kept, &smaller(vp9(8))), "smaller, surfaces enough");
+        assert!(!serves(&kept, &smaller(vp9(10))), "smaller, more surfaces");
+        for codec in [NvdecCodec::H264, NvdecCodec::Hevc, NvdecCodec::Av1] {
+            let kept = DecoderSpec {
+                codec,
+                ..hevc_4k(8, 2)
+            };
+            let more = DecoderSpec {
+                surfaces: 10,
+                ..kept
+            };
+            assert!(serves(&kept, &more), "{codec:?}: more surfaces, added");
+        }
+    }
+
+    /// Monochrome, 4:2:2, 4:4:4 and 12 bits take a kept decoder of their own size with surfaces
+    /// enough alone, never a larger one or one short of surfaces; 4:2:0 at 8 and 10 bits takes
+    /// either.
+    #[test]
+    fn only_4_2_0_at_8_and_10_bits_takes_a_larger_kept_decoder() {
+        let smaller = |spec: DecoderSpec| DecoderSpec {
+            width: 1920,
+            height: 1088,
+            ..spec
+        };
+        for bit_depth in [8, 10] {
+            let kept = hevc_4k(bit_depth, 9);
+            assert!(serves(&kept, &smaller(kept)), "4:2:0 at {bit_depth} bits");
+        }
+        let twelve = hevc_4k(12, 9);
+        let (mut monochrome, mut yuv422, mut yuv444) =
+            (hevc_4k(8, 9), hevc_4k(8, 9), hevc_4k(8, 9));
+        monochrome.chroma = ChromaFormat::Monochrome;
+        yuv422.chroma = ChromaFormat::Yuv422;
+        yuv444.chroma = ChromaFormat::Yuv444;
+        for kept in [twelve, monochrome, yuv422, yuv444] {
+            assert!(serves(&kept, &kept), "{kept:?}: its own size");
+            assert!(!serves(&kept, &smaller(kept)), "{kept:?}: a smaller size");
+            let more = DecoderSpec {
+                surfaces: 10,
+                ..kept
+            };
+            assert!(!serves(&kept, &more), "{kept:?}: more surfaces");
+        }
+    }
+
+    /// Of the kept decoders that serve a new one, one of the asked size before a larger, the
+    /// smallest larger, then one with surfaces enough before one short of them, then the one whose
+    /// surfaces are nearest the asked, the one kept longest among equals; none where none serves.
+    #[test]
+    fn the_kept_decoder_taken_is_the_smallest_then_the_fewest_surfaces_that_serve() {
         let kept = [
             hevc_4k(8, 20),
             hevc_4k(10, 9),
@@ -2082,8 +2338,60 @@ pub(crate) mod tests {
         assert_eq!(pick(kept.into_iter(), &hevc_4k(8, 8)), Some(2));
         assert_eq!(pick(kept.into_iter(), &hevc_4k(8, 12)), Some(0));
         assert_eq!(pick(kept.into_iter(), &hevc_4k(10, 9)), Some(1));
-        assert_eq!(pick(kept.into_iter(), &hevc_4k(10, 10)), None);
+        assert_eq!(
+            pick(kept.into_iter(), &hevc_4k(10, 10)),
+            Some(1),
+            "short of surfaces, added"
+        );
+        assert_eq!(
+            pick(kept.into_iter(), &hevc_4k(8, 30)),
+            Some(0),
+            "the least short"
+        );
         assert_eq!(pick(std::iter::empty(), &hevc_4k(8, 8)), None);
+        // A decoder of the asked size first, though it has more surfaces than a larger one; the 4K
+        // one for a stream the 1080p one is too small for.
+        let hd = |surfaces| DecoderSpec {
+            width: 1920,
+            height: 1088,
+            ..hevc_4k(8, surfaces)
+        };
+        let sizes = [hevc_4k(8, 6), hd(9), hd(20)];
+        assert_eq!(pick(sizes.into_iter(), &hd(8)), Some(1));
+        assert_eq!(pick(sizes.into_iter(), &hd(12)), Some(2));
+        let qhd = DecoderSpec {
+            width: 2560,
+            height: 1440,
+            ..hevc_4k(8, 4)
+        };
+        assert_eq!(pick(sizes.into_iter(), &qhd), Some(0));
+    }
+
+    /// A kept decoder made on another GPU is never taken, though its size and surfaces serve the
+    /// asked decoder, nor one short of surfaces that would be given more on its own GPU.
+    #[test]
+    fn a_kept_decoder_of_another_gpu_is_never_taken() {
+        let want = DecoderSpec {
+            width: 400,
+            height: 272,
+            ..hevc_4k(8, 8)
+        };
+        let kept = [
+            (false, want),
+            (false, hevc_4k(8, 9)),
+            (false, hevc_4k(8, 2)),
+            (true, hevc_4k(8, 2)),
+        ];
+        assert_eq!(
+            pick_on_gpu(kept.into_iter(), &want),
+            Some(3),
+            "the one on its GPU, given more surfaces"
+        );
+        assert_eq!(
+            pick_on_gpu(kept[..3].iter().copied(), &want),
+            None,
+            "none on its GPU"
+        );
     }
 
     /// Past the budget, the decoders kept longest go first, until the rest fit; a decoder alone
@@ -2115,6 +2423,82 @@ pub(crate) mod tests {
 
     /// A decoder made after one of its shape went takes that one's handle, every surface free,
     /// and decodes its pictures as a made one does; one of another bit depth is made.
+    /// A kept decoder whose reconfiguration to the asked size fails is destroyed, never kept
+    /// again, and a decoder of the asked size is made instead.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
+    fn a_kept_decoder_that_does_not_reconfigure_is_destroyed_and_one_made() {
+        use crate::nvidia::cuda::GpuSelector;
+        let gpu = Arc::new(Gpu::open(&GpuSelector::First).expect("an NVIDIA GPU"));
+        // Sizes no other test decodes, which no decoder kept in the process has.
+        let larger = DecoderSpec {
+            width: 1408,
+            height: 800,
+            ..hevc_4k(8, 8)
+        };
+        let smaller = DecoderSpec {
+            width: 704,
+            height: 400,
+            ..larger
+        };
+        let first = Decoder::new(Arc::clone(&gpu), &larger).expect("a decoder made");
+        let handle = first.inner.handle;
+        drop(first);
+        assert!(KEPT.lock().iter().any(|made| made.handle == handle), "kept");
+        let taken = TAKEN.load(Ordering::Relaxed);
+        FAIL_RESIZE.store(true, Ordering::SeqCst);
+        let made = Decoder::new(Arc::clone(&gpu), &smaller).expect("a decoder made");
+        assert!(
+            !FAIL_RESIZE.load(Ordering::SeqCst),
+            "the kept one's reconfiguration tried"
+        );
+        assert_eq!(TAKEN.load(Ordering::Relaxed), taken, "none taken");
+        assert!(
+            !KEPT.lock().iter().any(|kept| kept.handle == handle),
+            "the kept one destroyed, not kept again"
+        );
+        assert_eq!(made.size(), (704, 400));
+        assert_eq!(made.inner.spec.width, 704, "made for the asked size");
+        drop(made);
+    }
+
+    /// A kept decoder of the asked size with fewer surfaces than asked, whose reconfiguration to
+    /// them fails, is destroyed, never kept again, and a decoder of the asked surfaces is made
+    /// instead: no picture is decoded on the surfaces it had.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
+    fn a_kept_decoder_whose_surfaces_do_not_grow_is_destroyed_and_one_made_with_them() {
+        use crate::nvidia::cuda::GpuSelector;
+        let gpu = Arc::new(Gpu::open(&GpuSelector::First).expect("an NVIDIA GPU"));
+        destroy_kept();
+        let few = DecoderSpec {
+            width: 704,
+            height: 400,
+            ..hevc_4k(8, 2)
+        };
+        let more = DecoderSpec { surfaces: 8, ..few };
+        let first = Decoder::new(Arc::clone(&gpu), &few).expect("a decoder made");
+        let handle = first.inner.handle;
+        drop(first);
+        assert!(KEPT.lock().iter().any(|made| made.handle == handle), "kept");
+        let (taken, made_before) = (TAKEN.load(Ordering::Relaxed), MADE.load(Ordering::Relaxed));
+        FAIL_RESIZE.store(true, Ordering::SeqCst);
+        let made = Decoder::new(Arc::clone(&gpu), &more).expect("a decoder made");
+        assert!(
+            !FAIL_RESIZE.load(Ordering::SeqCst),
+            "the kept one's reconfiguration tried"
+        );
+        assert_eq!(TAKEN.load(Ordering::Relaxed), taken, "none taken");
+        assert_eq!(MADE.load(Ordering::Relaxed), made_before + 1, "one made");
+        assert!(
+            !KEPT.lock().iter().any(|kept| kept.handle == handle),
+            "the kept one destroyed, not kept again"
+        );
+        assert_eq!(made.inner.spec.surfaces, 8, "made with the asked surfaces");
+        assert_eq!(made.inner.free.lock().len(), 8, "every one of them free");
+        drop(made);
+    }
+
     #[test]
     #[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
     fn a_decoder_of_a_kept_shape_takes_the_kept_one() {

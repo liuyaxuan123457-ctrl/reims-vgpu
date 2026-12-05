@@ -1,7 +1,8 @@
 //! A device of several displays ([`GraphicsConfig::display_count`]): the counts and windows it
 //! takes, each display's read-back, and each display's cursor at the host's callbacks; and a
-//! window's captured pointer driving the guest's own mouse (`POINTER_MOTION`).
+//! window's pointer driving the guest's own mouse (`POINTER_MOTION`).
 
+use reims_vgpu_graphics::Spot;
 use reims_vgpu_window::Landed;
 
 use super::*;
@@ -229,6 +230,65 @@ fn a_guest_that_did_not_take_multi_display_has_no_display_1_cursor() {
     assert!(told.lock().iter().all(|(display, _)| *display == 0));
 }
 
+/// A one-display window's pointer, moving the guest's tablet while a guest that reports where its
+/// hidden cursor goes hides it, asks the guest where that cursor went (`POINTER_LOOK`), as each
+/// window's pointer does on a device of several displays, and the position goes on to the tablet:
+/// without the look, the hide of a game in a VM of one display would never count as a game's
+#[test]
+fn a_one_display_window_s_pointer_asks_where_the_hidden_cursor_goes() {
+    let told: Arc<Mutex<Vec<(u16, u16)>>> = Arc::default();
+    let tablet = Arc::clone(&told);
+    let mut window = WindowConfig::default();
+    window.callbacks.pointer = Some(Arc::new(move |x, y, _width, _height, _buttons| {
+        tablet.lock().push((x, y));
+    }));
+    let config = GraphicsConfig {
+        window: Some(window),
+        ..GraphicsConfig::default()
+    };
+    let device = GraphicsDevice::with_platform(Arc::new(FakePlatform::new()), config).unwrap();
+    device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_POINTER_MOTION >> 32) as u32,
+    );
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let mut guest = Guest::new(&device);
+    let places = RgfxHiddenPlaces {
+        header: RgfxMsgHeader {
+            r#type: RGFX_CMD_HIDDEN_PLACES,
+            size: 0,
+            seqno: 0,
+        },
+        reports: 1,
+        reserved_14: 0,
+    };
+    carried(&device, &mut guest, places.as_bytes().to_vec());
+    let hide = RgfxMoveCursor {
+        header: RgfxMsgHeader {
+            r#type: RGFX_CMD_MOVE_CURSOR,
+            size: 0,
+            seqno: 0,
+        },
+        display: 0,
+        x: 10,
+        y: 10,
+        visible: 0,
+    };
+    carried(&device, &mut guest, hide.as_bytes().to_vec());
+    let window = device.windows[0].weak().upgrade().unwrap();
+    window.pointer_from_beyond(20, 30, 1920, 1080, 0);
+    let look = RgfxPointerLook::read_from_bytes(&guest.event().expect("a POINTER_LOOK")).unwrap();
+    assert_eq!(
+        (look.header.r#type, look.display),
+        (RGFX_EVT_POINTER_LOOK, 0)
+    );
+    assert_eq!(
+        *told.lock(),
+        [(20, 30)],
+        "the position goes on to the tablet"
+    );
+}
+
 /// A window's pointer on a device of several displays tells a guest that took `POINTER_OVER`
 /// that the host's pointer is over the window's display: `POINTER_OVER` of that display at the
 /// event's point, with its buttons, is published, and the host's pointer callback, which moves
@@ -306,12 +366,20 @@ fn carried<P: ApiPlatform>(device: &GraphicsDevice<P>, guest: &mut Guest, comman
     assert_eq!(answered(device, guest, vblank(0, 0)), RGFX_STATUS_OK);
 }
 
-/// A captured pointer held at display 0's window's edge where the guest placed display 1 goes on
-/// through display 1's window: the guest is told `POINTER_OVER` of display 1 with the drag's
-/// button, display 1's host callback gets the positions once the guest's cursor shows there, and
-/// back over display 0 the pointer is display 0's window's again, the guest told it
-#[test]
-fn a_captured_pointer_past_the_shared_edge_goes_on_through_the_other_display_s_window() {
+/// Two displays side by side as the guest placed them, display 1 right of display 0, each with a
+/// window whose pointer callback records what it is told, and display 0's window's side of the
+/// guest's desktop ([`crate::window::Desktop`]).
+struct SideBySide {
+    device: GraphicsDevice<FakePlatform>,
+    guest: Guest,
+    /// What the windows' pointer callbacks were told, in order.
+    told: Arc<Mutex<Vec<String>>>,
+    desktop: Arc<crate::window::Desktop>,
+    /// Display 0's window's side of the desktop.
+    beyond: Arc<dyn reims_vgpu_window::PointerBeyond>,
+}
+
+fn side_by_side() -> SideBySide {
     let told: Arc<Mutex<Vec<String>>> = Arc::default();
     let window = |display: u32| {
         let told = Arc::clone(&told);
@@ -376,6 +444,28 @@ fn a_captured_pointer_past_the_shared_edge_goes_on_through_the_other_display_s_w
     let mut config = WindowConfig::default();
     desktop.give(&mut config, 0);
     let beyond = config.callbacks.beyond.unwrap();
+    SideBySide {
+        device,
+        guest,
+        told,
+        desktop,
+        beyond,
+    }
+}
+
+/// A drag's pointer held at display 0's window's edge where the guest placed display 1 goes on
+/// through display 1's window: the guest is told `POINTER_OVER` of display 1 with the drag's
+/// button, display 1's host callback gets the positions once the guest's cursor shows there, and
+/// back over display 0 the pointer is display 0's window's again, the guest told it
+#[test]
+fn a_captured_pointer_past_the_shared_edge_goes_on_through_the_other_display_s_window() {
+    let SideBySide {
+        device,
+        mut guest,
+        told,
+        beyond,
+        ..
+    } = side_by_side();
     let windows: Vec<_> = device.windows.iter().map(|w| w.weak()).collect();
     let left = reims_vgpu_window::BUTTON_LEFT;
     let mode = (1920, 1080);
@@ -416,6 +506,55 @@ fn a_captured_pointer_past_the_shared_edge_goes_on_through_the_other_display_s_w
         Landed::Lost,
         "the window's again"
     );
+}
+
+/// A drag's last button up with its pointer over display 1 hands the drop to display 1's window,
+/// at the guest's cursor there, which puts the host's pointer over that pixel of its image, so the
+/// two agree; the pointer is display 0's window's again. A drag that came back first hands nothing
+#[test]
+fn a_drag_s_end_past_the_shared_edge_puts_the_host_s_pointer_on_the_guest_s_cursor() {
+    let SideBySide {
+        device,
+        mut guest,
+        told,
+        desktop,
+        beyond,
+    } = side_by_side();
+    let left = reims_vgpu_window::BUTTON_LEFT;
+    let mode = (1920, 1080);
+    device.windows[0]
+        .window()
+        .pointer_from_beyond(1919, 500, 1920, 1080, left);
+    assert!(beyond.leave((1919, 500), mode));
+    assert_eq!(beyond.moved((2.0, 0.0), left), Landed::Elsewhere);
+    let p = RgfxPointerOver::read_from_bytes(&guest.event().unwrap()).unwrap();
+    assert_eq!((p.display, p.x, p.y), (1, 1, 500));
+    carried(&device, &mut guest, move_cursor(1, 1, 500));
+    assert_eq!(beyond.moved((4.0, 2.0), left), Landed::Elsewhere);
+    // The button comes up over display 1, then the drag drops there.
+    assert_eq!(beyond.moved((0.0, 0.0), 0), Landed::Elsewhere);
+    assert_eq!(told.lock().last().unwrap(), "1: 5,502 of 1920x1080 0");
+    beyond.dropped();
+    assert_eq!(
+        *desktop.handed.lock(),
+        [Spot {
+            display: 1,
+            x: 5,
+            y: 502,
+            width: 1920,
+            height: 1080
+        }]
+    );
+    assert_eq!(
+        beyond.moved((1.0, 0.0), 0),
+        Landed::Lost,
+        "the window's again"
+    );
+    // A drag that came back over display 0 before its end hands nothing.
+    assert!(beyond.leave((1919, 500), mode));
+    beyond.come_back();
+    beyond.dropped();
+    assert_eq!(desktop.handed.lock().len(), 1);
 }
 
 /// A device with a window offers `POINTER_MOTION`, and a headless one does not; a window the

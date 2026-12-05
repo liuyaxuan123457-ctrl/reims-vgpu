@@ -6,18 +6,33 @@
 //! session's thread, in order. The host's own requests (flag `HOST_EXPECTS_REPLY`) wait for the
 //! guest's reply (flag `REPLY_TO_HOST`), which goes straight to the request that waits for it
 //! ([`Session::deliver`]), not through the session's queue.
+//!
+//! What a reply lent goes back once whenever it comes: to the request that waits for it, which
+//! lets go of what it keeps none of; past its request's wait, at once; and as its wait ends, the
+//! reply that was handed over then is taken back from the ended wait and let go of
+//! ([`Shared::request`]), so the guest's kext gets its `rels`, and its lends, of which it holds a
+//! bounded number, are not held for good. A request may leave what a reply past its wait gets
+//! besides ([`Shared::request_then`]: a decoder's `Dbuf` frees the buffer such a reply names), for
+//! the last [`LATE_KEPT`] requests that stopped waiting.
+//!
+//! The device's reset ends every session ([`Session::close`]): the guest's kext let go of every
+//! lend at its stop, and the pages a lent surface named may be the rebooted guest's. A closed
+//! session sends nothing, its requests end at once unanswered, and its thread carries out no
+//! message past the one in hand, letting go of what each lent; [`Ended`] waits for the thread's
+//! end, past which nothing of the session writes the guest's memory.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use crate::core::fourcc::FourCc;
-use crate::core::runtime::{self, Answerer, Runtime};
+use crate::core::runtime::{self, Answer, Answerer, MonoTime, Runtime, Unanswered};
 use crate::core::sync::Mutex;
 use crate::paravirt::message::{GuestUuid, MessageFlags, MessageHeader, MessageWriter};
 use crate::paravirt::status::{self, OsStatus};
+use crate::video_delay::{self, Point};
 
 /// A guest surface a message lent the host, as the device resolved it: held by the host until it
 /// lets go of it with a `rels` of [`LentSurface::id`].
@@ -26,12 +41,22 @@ pub trait LentSurface: Send + Sync + std::fmt::Debug {
     fn id(&self) -> u64;
     /// The device's own type, for its backend to read.
     fn as_any(&self) -> &dyn std::any::Any;
+    /// Called as the host lets go of the surface, before the `rels` that names it goes to the
+    /// link, sent or not: the device's own type may note that the host gave it up, so a surface
+    /// dropped before this is one the host lost hold of with no `rels`. Nothing by default.
+    fn letting_go(&self) {}
 }
 
 /// The way the host's messages reach the guest's VideoToolbox, from any thread.
 pub trait Link: Send + Sync {
     /// Sends `message`, a `vtpv` message or a `rels` box; false where it was not sent.
     fn send(&self, message: &[u8]) -> bool;
+
+    /// Counts one more of the degradation of code `code` a session met (`super::MESSAGE_UNREAD`,
+    /// `super::ENCODER_PROPERTY_REFUSED`), in the device's degradation counts
+    /// (docs/conventions.md, "Each degradation is logged once per boot, then counted"). Nothing
+    /// by default.
+    fn count(&self, _code: &'static str) {}
 }
 
 /// The `rels` box that tells the guest the host holds these surfaces no longer: a big-endian size
@@ -48,6 +73,14 @@ pub fn surface_release(ids: &[u64]) -> Vec<u8> {
     bytes
 }
 
+/// The requests that stopped waiting whose late reply a [`Late`] is kept for, the latest: past
+/// them, the oldest's goes, and its reply, should it come, only gives back what it lent.
+pub const LATE_KEPT: usize = 64;
+
+/// What a reply past its request's wait gets besides giving back what it lent
+/// ([`Shared::request_then`]).
+pub(crate) type Late = Box<dyn FnOnce(&Shared, &GuestReply) + Send>;
+
 /// The guest's reply to a host request, with the surfaces it lent.
 pub(crate) struct GuestReply {
     pub(crate) bytes: Vec<u8>,
@@ -61,21 +94,80 @@ pub(crate) struct Shared {
     link: Mutex<Option<Arc<dyn Link>>>,
     /// The host's requests waiting for the guest's reply, by reply identifier.
     waiting: Mutex<HashMap<u64, Answerer<GuestReply>>>,
+    /// What the late reply of each request that stopped waiting gets ([`Late`]), by reply
+    /// identifier, the oldest first, the last [`LATE_KEPT`]. Taken under `waiting`'s lock, so a
+    /// reply finds its request waiting or this.
+    late: Mutex<VecDeque<(u64, Late)>>,
     /// The next host request's reply identifier.
     next_request: AtomicU64,
+    /// The device's reset ended the session ([`Self::close`]).
+    closed: AtomicBool,
+    /// What runs as a request's wait ends with no answer, before the request stops waiting: the
+    /// tests' way into the instant a reply may come in.
+    #[cfg(test)]
+    at_timeout: Mutex<Option<AtTimeout>>,
 }
 
+/// What a test runs as a request's wait ends with no answer ([`Shared`]'s `at_timeout`).
+#[cfg(test)]
+type AtTimeout = Box<dyn FnOnce(&Shared) + Send>;
+
 impl Shared {
-    /// Sends `message` on the last link; false where there is none or it was not sent.
+    /// What a session of `uuid` shares, its messages going on `link`.
+    pub(crate) fn new(uuid: GuestUuid, link: Option<Arc<dyn Link>>) -> Self {
+        Self {
+            uuid,
+            link: Mutex::new(link),
+            waiting: Mutex::new(HashMap::new()),
+            late: Mutex::new(VecDeque::new()),
+            next_request: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+            #[cfg(test)]
+            at_timeout: Mutex::new(None),
+        }
+    }
+
+    /// Sends `message` on the last link; false where there is none, the session is closed, or it
+    /// was not sent.
     pub(crate) fn send(&self, message: &[u8]) -> bool {
+        if self.closed() {
+            return false;
+        }
         let link = self.link.lock().clone();
         link.is_some_and(|link| link.send(message))
+    }
+
+    /// Counts one more of `code` on the last link, where there is one ([`Link::count`]).
+    pub(crate) fn count(&self, code: &'static str) {
+        let link = self.link.lock().clone();
+        if let Some(link) = link {
+            link.count(code);
+        }
+    }
+
+    /// Ends the session's exchange with the guest, as the device's reset does: nothing more is
+    /// sent, and the host's requests waiting for a reply end at once unanswered, as one that
+    /// begins after this does. Its thread then carries out no further message
+    /// ([`Self::closed`]).
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let waiting = std::mem::take(&mut *self.waiting.lock());
+        drop(waiting);
+    }
+
+    /// Whether the device's reset ended the session ([`Self::close`]).
+    pub(crate) fn closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     /// Lets go of `surfaces`, where there are any: a `rels` of their IDs.
     pub(crate) fn let_go(&self, surfaces: &[Arc<dyn LentSurface>]) {
         if surfaces.is_empty() {
             return;
+        }
+        video_delay::at(Point::Rels).wait();
+        for surface in surfaces {
+            surface.letting_go();
         }
         let ids: Vec<u64> = surfaces.iter().map(|surface| surface.id()).collect();
         if !self.send(&surface_release(&ids)) {
@@ -103,7 +195,8 @@ impl Shared {
 
     /// Sends `before` as they are, then `last`, the request of reply identifier `id`, and waits
     /// `wait` on `runtime` for the guest's reply to it; `kVTParameterErr` where a message was not
-    /// sent or the reply did not come in time.
+    /// sent or the reply did not come in time. A reply handed over as the wait ended, which
+    /// nothing then takes, is taken from the ended wait and what it lent let go of.
     pub(crate) fn request(
         &self,
         runtime: &dyn Runtime,
@@ -111,6 +204,20 @@ impl Shared {
         before: &[Vec<u8>],
         last: &[u8],
         wait: Duration,
+    ) -> Result<GuestReply, OsStatus> {
+        self.request_then(runtime, id, before, last, wait, None)
+    }
+
+    /// [`Self::request`], and `then` for its reply where it comes past the wait, the one handed
+    /// over as the wait ended among them, before what it lent goes back.
+    pub(crate) fn request_then(
+        &self,
+        runtime: &dyn Runtime,
+        id: u64,
+        before: &[Vec<u8>],
+        last: &[u8],
+        wait: Duration,
+        then: Option<Late>,
     ) -> Result<GuestReply, OsStatus> {
         let kind = crate::paravirt::message::read_header(last, 0)
             .map(|header| header.message_type)
@@ -124,10 +231,80 @@ impl Shared {
         }
         let deadline = runtime.deadline_in(wait);
         answer.wait_until(runtime, deadline).map_err(|unanswered| {
-            self.waiting.lock().remove(&id);
+            #[cfg(test)]
+            {
+                let at_timeout = self.at_timeout.lock().take();
+                if let Some(at_timeout) = at_timeout {
+                    at_timeout(self);
+                }
+            }
+            let mut waiting = self.waiting.lock();
+            if waiting.remove(&id).is_some() {
+                if let Some(then) = then {
+                    self.keep_late(id, then);
+                }
+                drop(waiting);
+            } else {
+                drop(waiting);
+                // The reply came as the wait ended: its deliver took the answerer, and gives the
+                // reply to the ended wait at once. It is a late reply, as a later one is.
+                if let Ok(late) = answer.wait_until(runtime, MonoTime::END) {
+                    self.late_reply(then, &late);
+                }
+            }
             log::warn!("hardware video: no answer to {kind} in {wait:?}: {unanswered:?}");
             status::PARAMETER
         })
+    }
+
+    /// Hands the guest's reply `bytes` to the request of reply identifier `reply_id`, with the
+    /// surfaces it lent: to the request that waits for it, else, past its wait, to what its
+    /// request left for it, and what it lent goes back.
+    pub(crate) fn deliver_reply(
+        &self,
+        reply_id: u64,
+        bytes: &[u8],
+        surfaces: Vec<Arc<dyn LentSurface>>,
+    ) {
+        let reply = GuestReply {
+            bytes: bytes.to_vec(),
+            surfaces,
+        };
+        let mut waiting = self.waiting.lock();
+        if let Some(answerer) = waiting.remove(&reply_id) {
+            drop(waiting);
+            answerer.give(reply);
+            return;
+        }
+        let then = self.take_late(reply_id);
+        drop(waiting);
+        self.late_reply(then, &reply);
+    }
+
+    /// A reply past its request's wait: `then`, where its request left it, then what it lent
+    /// goes back.
+    fn late_reply(&self, then: Option<Late>, reply: &GuestReply) {
+        if let Some(then) = then {
+            then(self, reply);
+        }
+        self.let_go(&reply.surfaces);
+    }
+
+    /// Keeps `then` for the late reply of request `id`, the oldest kept going past
+    /// [`LATE_KEPT`].
+    fn keep_late(&self, id: u64, then: Late) {
+        let mut late = self.late.lock();
+        if late.len() == LATE_KEPT {
+            late.pop_front();
+        }
+        late.push_back((id, then));
+    }
+
+    /// What request `id` left for its late reply, where it is kept.
+    fn take_late(&self, id: u64) -> Option<Late> {
+        let mut late = self.late.lock();
+        let at = late.iter().position(|(kept, _)| *kept == id)?;
+        late.remove(at).map(|(_, then)| then)
     }
 }
 
@@ -142,6 +319,19 @@ pub(crate) struct Job {
 pub(crate) struct Session {
     queue: Sender<Job>,
     shared: Arc<Shared>,
+    /// Ends, unanswered, as the session's thread ends ([`Ended`]).
+    ended: Answer<()>,
+}
+
+/// The end of a closed session's thread ([`Session::close`]): once it has ended, nothing of the
+/// session writes the guest's memory.
+pub(crate) struct Ended(Answer<()>);
+
+impl Ended {
+    /// Waits on `runtime` until `deadline` for the thread's end: whether it has ended.
+    pub(crate) fn wait_until(&self, runtime: &dyn Runtime, deadline: MonoTime) -> bool {
+        self.0.wait_until(runtime, deadline) != Err(Unanswered::TimedOut)
+    }
 }
 
 impl Session {
@@ -154,16 +344,31 @@ impl Session {
         link: Option<Arc<dyn Link>>,
         worker: impl FnOnce(Arc<Shared>, Receiver<Job>) + Send + 'static,
     ) -> std::io::Result<Self> {
-        let shared = Arc::new(Shared {
-            uuid,
-            link: Mutex::new(link),
-            waiting: Mutex::new(HashMap::new()),
-            next_request: AtomicU64::new(1),
-        });
+        let shared = Arc::new(Shared::new(uuid, link));
         let (queue, jobs) = channel();
         let theirs = Arc::clone(&shared);
-        runtime.spawn(thread, Box::new(move || worker(theirs, jobs)))?;
-        Ok(Self { queue, shared })
+        let (done, ended) = runtime::answer();
+        let run = move || {
+            worker(theirs, jobs);
+            // The thread's end, which `ended` hears as `done` goes unanswered.
+            drop(done);
+        };
+        runtime.spawn(thread, Box::new(run))?;
+        Ok(Self {
+            queue,
+            shared,
+            ended,
+        })
+    }
+
+    /// Ends the session as the device's reset does ([`Shared::close`]): its thread carries out
+    /// no message past the one in hand, and ends once that one is done and its queue let go of,
+    /// which the [`Ended`] answered waits for.
+    pub(crate) fn close(self) -> Ended {
+        self.shared.close();
+        let Self { queue, ended, .. } = self;
+        drop(queue);
+        Ended(ended)
     }
 
     /// Takes the guest's message `bytes` for the session, with the surfaces it lent and the link
@@ -181,15 +386,7 @@ impl Session {
             *self.shared.link.lock() = Some(link);
         }
         if header.flags.contains(MessageFlags::REPLY_TO_HOST) {
-            let waiting = self.shared.waiting.lock().remove(&header.reply_id);
-            match waiting {
-                Some(answerer) => answerer.give(GuestReply {
-                    bytes: bytes.to_vec(),
-                    surfaces,
-                }),
-                // A reply past its request's wait: what it lent goes back.
-                None => self.shared.let_go(&surfaces),
-            }
+            self.shared.deliver_reply(header.reply_id, bytes, surfaces);
             return status::NO_ERROR;
         }
         let job = Job {
@@ -205,3 +402,6 @@ impl Session {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

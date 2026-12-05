@@ -1,0 +1,152 @@
+//! A host request's reply and what it lent, however late it comes, and the host's let-go of a
+//! lent surface.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use super::*;
+use crate::core::runtime::StdRuntime;
+
+/// A link that keeps what the host sent on it.
+#[derive(Default)]
+struct Sent(Mutex<Vec<Vec<u8>>>);
+
+impl Link for Sent {
+    fn send(&self, message: &[u8]) -> bool {
+        self.0.lock().push(message.to_vec());
+        true
+    }
+}
+
+/// A surface the guest lent, by its lend.
+#[derive(Debug)]
+struct Surface(u64);
+
+impl LentSurface for Surface {
+    fn id(&self) -> u64 {
+        self.0
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// The `rels` boxes `sent` carried.
+fn releases(sent: &Sent) -> Vec<Vec<u8>> {
+    (sent.0.lock().iter())
+        .filter(|message| message.get(4..8) == Some(b"rels".as_slice()))
+        .cloned()
+        .collect()
+}
+
+/// A reply that comes as its request's wait ends, after the wait gave up and before the request
+/// stops waiting, is answered no more than a later one: the request fails, and the surface the
+/// reply lent goes back, once.
+#[test]
+fn a_reply_that_comes_as_its_wait_ends_gives_back_what_it_lent_once() {
+    let sent = Arc::new(Sent::default());
+    let link: Arc<dyn Link> = Arc::clone(&sent) as Arc<dyn Link>;
+    let shared = Shared::new(GuestUuid([1; 16]), Some(link));
+    let (id, message) = shared.request_message(FourCc::new(*b"Dbuf"), |_| {});
+    *shared.at_timeout.lock() = Some(Box::new(move |shared: &Shared| {
+        shared.deliver_reply(id, &[], vec![Arc::new(Surface(7))]);
+    }));
+    let runtime = StdRuntime::shared();
+    let answered = shared.request(
+        &*runtime,
+        id,
+        &[],
+        &message.finish(),
+        Duration::from_millis(1),
+    );
+    assert_eq!(answered.err(), Some(status::PARAMETER));
+    assert_eq!(releases(&sent), [surface_release(&[7])]);
+}
+
+/// A reply past its request's wait gives back what it lent, once.
+#[test]
+fn a_reply_past_its_wait_gives_back_what_it_lent_once() {
+    let sent = Arc::new(Sent::default());
+    let link: Arc<dyn Link> = Arc::clone(&sent) as Arc<dyn Link>;
+    let shared = Shared::new(GuestUuid([1; 16]), Some(link));
+    let (id, message) = shared.request_message(FourCc::new(*b"Dbuf"), |_| {});
+    let runtime = StdRuntime::shared();
+    let answered = shared.request(
+        &*runtime,
+        id,
+        &[],
+        &message.finish(),
+        Duration::from_millis(1),
+    );
+    assert_eq!(answered.err(), Some(status::PARAMETER));
+    shared.deliver_reply(id, &[], vec![Arc::new(Surface(8))]);
+    assert_eq!(releases(&sent), [surface_release(&[8])]);
+}
+
+/// A reply that comes as its request's wait ends gets what its request left for a late reply,
+/// before what it lent goes back.
+#[test]
+fn a_reply_that_comes_as_its_wait_ends_gets_what_its_request_left() {
+    let sent = Arc::new(Sent::default());
+    let link: Arc<dyn Link> = Arc::clone(&sent) as Arc<dyn Link>;
+    let shared = Shared::new(GuestUuid([1; 16]), Some(link));
+    let (id, message) = shared.request_message(FourCc::new(*b"Dbuf"), |_| {});
+    *shared.at_timeout.lock() = Some(Box::new(move |shared: &Shared| {
+        shared.deliver_reply(id, b"late", vec![Arc::new(Surface(9))]);
+    }));
+    let then: Late = Box::new(|shared: &Shared, reply: &GuestReply| {
+        assert_eq!(reply.bytes, b"late");
+        shared.send(b"then");
+    });
+    let runtime = StdRuntime::shared();
+    let answered = shared.request_then(
+        &*runtime,
+        id,
+        &[],
+        &message.finish(),
+        Duration::from_millis(1),
+        Some(then),
+    );
+    assert_eq!(answered.err(), Some(status::PARAMETER));
+    let sent = sent.0.lock();
+    let after_request = &sent[1..];
+    assert_eq!(after_request, [b"then".to_vec(), surface_release(&[9])]);
+}
+
+/// A surface the guest lent, which notes the host's let-go of it.
+#[derive(Debug, Default)]
+struct Noted(AtomicBool);
+
+impl LentSurface for Noted {
+    fn id(&self) -> u64 {
+        5
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn letting_go(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The host tells each surface it lets go of so, its `rels` sent or not, and no other
+#[test]
+fn a_surface_let_go_is_told_so_sent_or_not() {
+    let sent = Arc::new(Sent::default());
+    let link: Arc<dyn Link> = Arc::clone(&sent) as Arc<dyn Link>;
+    let shared = Shared::new(GuestUuid([1; 16]), Some(link));
+    let (gone, kept) = (Arc::new(Noted::default()), Arc::new(Noted::default()));
+    shared.let_go(&[Arc::clone(&gone) as Arc<dyn LentSurface>]);
+    assert!(gone.0.load(Ordering::SeqCst));
+    assert!(!kept.0.load(Ordering::SeqCst));
+    assert_eq!(releases(&sent), [surface_release(&[5])]);
+
+    let unlinked = Shared::new(GuestUuid([2; 16]), None);
+    let unsent = Arc::new(Noted::default());
+    unlinked.let_go(&[Arc::clone(&unsent) as Arc<dyn LentSurface>]);
+    assert!(unsent.0.load(Ordering::SeqCst), "with no link to send on");
+}

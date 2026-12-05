@@ -90,7 +90,9 @@ impl DropBatch {
         if paths.len() < MAX_DROP_PATHS {
             paths.push(path);
         }
-        if self.last_pos.is_none() && let Some((x, y)) = pos {
+        if self.last_pos.is_none()
+            && let Some((x, y)) = pos
+        {
             self.position(x, y);
         }
     }
@@ -100,7 +102,9 @@ impl DropBatch {
         if chunk.is_empty() {
             return;
         }
-        if self.last_pos.is_none() && let Some((x, y)) = pos {
+        if self.last_pos.is_none()
+            && let Some((x, y)) = pos
+        {
             self.position(x, y);
         }
         if self.text_bytes == MAX_DROP_TEXT_BYTES {
@@ -221,7 +225,10 @@ static DROP_TX: OnceLock<SyncSender<DropPayload>> = OnceLock::new();
 /// Starts the HTTP worker when the runtime provides a valid local URL and bearer token.
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "windows")),
-    expect(dead_code, reason = "only the SDL thread starts the host drop forwarder")
+    expect(
+        dead_code,
+        reason = "only the SDL thread starts the host drop forwarder"
+    )
 )]
 pub(crate) fn install_host_drop_forwarder() {
     let Ok(url) = std::env::var("REIMS_GO_DROP_URL") else {
@@ -290,7 +297,12 @@ mod tests {
     use std::net::TcpListener;
 
     /// Guest image offset from the window edges.
-    const IMAGE: Rect = Rect { x: 10.0, y: 20.0, width: 40.0, height: 80.0 };
+    const IMAGE: Rect = Rect {
+        x: 10.0,
+        y: 20.0,
+        width: 40.0,
+        height: 80.0,
+    };
 
     /// Coordinates use half-open image bounds and clamp outside those bounds.
     #[test]
@@ -308,7 +320,16 @@ mod tests {
             assert_eq!(normalize_point(point, IMAGE), center);
         }
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            for image in [Rect { width: bad, ..IMAGE }, Rect { height: bad, ..IMAGE }] {
+            for image in [
+                Rect {
+                    width: bad,
+                    ..IMAGE
+                },
+                Rect {
+                    height: bad,
+                    ..IMAGE
+                },
+            ] {
                 assert_eq!(normalize_point(Some((20.0, 80.0)), image), center);
             }
         }
@@ -324,7 +345,9 @@ mod tests {
         batch.position(20.0, 80.0);
         batch.position(f64::NAN, 90.0);
         batch.file("second".into(), Some((40.0, 30.0)));
-        let p = batch.complete(42, IMAGE, Some((30.0, 60.0))).expect("two files");
+        let p = batch
+            .complete(42, IMAGE, Some((30.0, 60.0)))
+            .expect("two files");
         assert_eq!(p.display_index, 42);
         assert_eq!(p.paths, ["first", "second"]);
         assert_eq!((p.norm_x, p.norm_y, p.in_image), (0.25, 0.75, true));
@@ -352,7 +375,9 @@ mod tests {
         batch.position(20.0, 80.0);
         assert!(batch.complete(1, IMAGE, None).is_none());
         batch.file("next".into(), None);
-        let p = batch.complete(2, IMAGE, Some((60.0, 60.0))).expect("fresh drop");
+        let p = batch
+            .complete(2, IMAGE, Some((60.0, 60.0)))
+            .expect("fresh drop");
         assert_eq!((p.norm_x, p.norm_y, p.in_image), (1.0, 0.5, false));
     }
 
@@ -430,10 +455,13 @@ mod tests {
             paths: Vec::new(),
             ..sample()
         };
-        assert_eq!(encode_drop_json(&p), concat!(
-            r#"{"display_index":17,"norm_x":0.25,"norm_y":0.75,"in_image":true,"#,
-            r#""text":"你好 \"\\\n"}"#,
-        ));
+        assert_eq!(
+            encode_drop_json(&p),
+            concat!(
+                r#"{"display_index":17,"norm_x":0.25,"norm_y":0.75,"in_image":true,"#,
+                r#""text":"你好 \"\\\n"}"#,
+            )
+        );
     }
 
     /// An example drop containing Unicode, delimiters and control characters.
@@ -444,31 +472,52 @@ mod tests {
             norm_y: 0.75,
             in_image: true,
             text: None,
-            paths: vec![r"D:\Downloads\测试.pdf".into(), "\"\u{8}\u{c}\n\r\t\0\u{10}".into()],
+            paths: vec![
+                r"D:\Downloads\测试.pdf".into(),
+                "\"\u{8}\u{c}\n\r\t\0\u{10}".into(),
+            ],
         }
     }
 
     /// Checks UTF-8 preservation and each class of RFC 8259 escape.
     #[test]
     fn encodes_json_paths() {
-        assert_eq!(encode_drop_json(&sample()), concat!(
-            r#"{"display_index":17,"norm_x":0.25,"norm_y":0.75,"in_image":true,"paths":["#,
-            r#""D:\\Downloads\\测试.pdf","\"\b\f\n\r\t\u0000\u0010"]}"#,
-        ));
+        assert_eq!(
+            encode_drop_json(&sample()),
+            concat!(
+                r#"{"display_index":17,"norm_x":0.25,"norm_y":0.75,"in_image":true,"paths":["#,
+                r#""D:\\Downloads\\测试.pdf","\"\b\f\n\r\t\u0000\u0010"]}"#,
+            )
+        );
     }
 
     /// Only the literal loopback host, a numeric nonzero port and a safe path are accepted.
     #[test]
     fn validates_loopback_urls() {
         let addr = SocketAddr::from(([127, 0, 0, 1], 42));
-        assert_eq!(parse_loopback_drop_url("http://127.0.0.1:42"), Some((addr, "/v1/host-drop".into())));
-        assert_eq!(parse_loopback_drop_url("http://127.0.0.1:42/drop?q=1"), Some((addr, "/drop?q=1".into())));
+        assert_eq!(
+            parse_loopback_drop_url("http://127.0.0.1:42"),
+            Some((addr, "/v1/host-drop".into()))
+        );
+        assert_eq!(
+            parse_loopback_drop_url("http://127.0.0.1:42/drop?q=1"),
+            Some((addr, "/drop?q=1".into()))
+        );
         for raw in [
-            "https://127.0.0.1:42/drop", "http://localhost:42/drop", "http://127.0.0.2:42/drop",
-            "http://[::1]:42/drop", "http://127.0.0.1:/drop", "http://127.0.0.1:0/drop",
-            "http://127.0.0.1:65536/drop", "http://127.0.0.1:+42/drop", "http://127.0.0.1:42@evil/drop",
-            "http://127.0.0.1:42/a b", "http://127.0.0.1:42/a\rheader", "http://127.0.0.1:42/a\nheader",
-            " http://127.0.0.1:42", "http://127.0.0.1:42/drop\r\n",
+            "https://127.0.0.1:42/drop",
+            "http://localhost:42/drop",
+            "http://127.0.0.2:42/drop",
+            "http://[::1]:42/drop",
+            "http://127.0.0.1:/drop",
+            "http://127.0.0.1:0/drop",
+            "http://127.0.0.1:65536/drop",
+            "http://127.0.0.1:+42/drop",
+            "http://127.0.0.1:42@evil/drop",
+            "http://127.0.0.1:42/a b",
+            "http://127.0.0.1:42/a\rheader",
+            "http://127.0.0.1:42/a\nheader",
+            " http://127.0.0.1:42",
+            "http://127.0.0.1:42/drop\r\n",
         ] {
             assert!(parse_loopback_drop_url(raw).is_none(), "{raw:?}");
         }
@@ -481,7 +530,12 @@ mod tests {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let payload = sample();
-        post_loopback_drop(listener.local_addr()?, "/custom/drop", "test-token", &payload)?;
+        post_loopback_drop(
+            listener.local_addr()?,
+            "/custom/drop",
+            "test-token",
+            &payload,
+        )?;
         let (mut stream, _) = listener.accept()?;
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -489,11 +543,19 @@ mod tests {
         stream.read_to_string(&mut request)?;
         let (headers, body) = request.split_once("\r\n\r\n").expect("HTTP headers");
         assert_eq!(headers.lines().next(), Some("POST /custom/drop HTTP/1.1"));
-        for field in ["Host: 127.0.0.1", "Authorization: Bearer test-token",
-                      "Content-Type: application/json", "Connection: close"] {
+        for field in [
+            "Host: 127.0.0.1",
+            "Authorization: Bearer test-token",
+            "Content-Type: application/json",
+            "Connection: close",
+        ] {
             assert!(headers.lines().any(|line| line == field), "{field}");
         }
-        assert!(headers.lines().any(|line| line == format!("Content-Length: {}", body.len())));
+        assert!(
+            headers
+                .lines()
+                .any(|line| line == format!("Content-Length: {}", body.len()))
+        );
         assert_eq!(body, encode_drop_json(&payload));
         Ok(())
     }

@@ -19,21 +19,26 @@
 //! buffer keeps; each `Buffer::export_memory` (an opaque fd's) or `Buffer::export_dma_buf` (a
 //! dma-buf's) answers a duplicate of it (`dup`), the caller's own, as an import takes it.
 //!
-//! **The acquire.** `Buffer::external_write_done` is rt's `Block::external_writes_done`: the
-//! block's acquire from the other API's queue family, recorded in rt's upload ahead of every
-//! command buffer committed after it, which then reads what that API wrote. No release goes back
-//! to the other API: it touches nothing of the block between the acquire and its next write of
-//! a whole picture (rt's contract). NVDEC's landing meets it, writing each picture's rows whole;
-//! so does VA-API's, which decodes into a cache only a picture no later picture predicts from,
-//! and writes every other one there by its video processing (reims-vgpu's `graphics::vaapi`), so
-//! that no decode reads a reference from the block.
+//! **The ready point.** The block is rt's until its making, the release of its buffer to the
+//! other API's queue family that rt records for its first submission after the make. Nothing the
+//! other API writes may reach the memory before that submission has completed (rt's hand-over
+//! contract), so each export waits for it first (rt's `Block::wait_until_ready`, which has the
+//! submission go at once where none has), as an exported surface's export does
+//! (`super::surface`): the other API's first access follows its import, which follows the export.
 //!
-//! **The release.** An opaque fd's buffer that the device writes for CUDA to read, NVENC's input
-//! (reims-vgpu's `graphics::nvidia::encode::fill`), is handed over by rt's
-//! `BlitCommandEncoder::release_to_external` (`BlitEncoder::release_to_external`), recorded after
-//! the blit's copies into it, before CUDA reads it once the command buffer completed. No acquire
-//! comes back: nothing reads the buffer through the device before its next copy, which writes it
-//! anew (rt's contract).
+//! **The hand-over.** Each submission of rt's that uses the block acquires it from the other
+//! API's queue family at its head and releases it to that family at its end (rt's hand-over
+//! contract), so the other API owns the block between rt's submissions, and a command buffer
+//! that used it completes only once it is handed back. The callers wait for their command
+//! buffers before the other API's next access: NVENC's input (reims-vgpu's
+//! `graphics::nvidia::encode::fill`) and VA-API's (`graphics::vaapi::fill`) are read only once
+//! the blit or fill that wrote them has completed.
+//!
+//! **The acquire.** `Buffer::external_write_done` is rt's `Block::external_writes_done`, said once
+//! the other API's work that wrote the block has completed and before the command buffers that
+//! read what it wrote are committed: a mark on the host side alone, which records nothing and
+//! waits for nothing, so that a texture over a buffer in the block in an image of its own takes
+//! the block's bytes again before its next use.
 //!
 //! **Deferred exports** ([`deferred`], `GpuDevice::new_deferred_exportable_buffer_of_length`). A
 //! deferred buffer (`super::buffer`, "Deferred memory") may name the export its memory takes:
@@ -48,13 +53,12 @@
 //!
 //! **Refusals.** Where rt makes no exported block (a device that exports no opaque fd, a dma-buf
 //! without the foreign queue family, a limit) or no buffer in it, the call answers `None` and the
-//! caller makes the buffer as any other: counted ([`EXPORT_REFUSED_CODE`]), the process's first
-//! with a line naming rt's error. rt copies no frame for it. Options of a storage mode other than
-//! Private are declined uncounted (rt exports Private memory alone), the caller's make counting
-//! what Metal refuses of them.
+//! caller makes the buffer as any other: counted ([`EXPORT_REFUSED_CODE`]), the first of each
+//! kind of rt's error with a line naming it (docs/conventions.md). rt copies no frame for it.
+//! Options of a storage mode other than Private are declined uncounted (rt exports Private memory
+//! alone), the caller's make counting what Metal refuses of them.
 
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use metal2vulkan_runtime as rt;
 
@@ -63,6 +67,7 @@ use crate::core::platform::resource::ExportedMemory;
 use super::RtObj;
 use super::buffer::{self, RtBuffer};
 use super::device::RtDevice;
+use super::unbuilt::classed;
 
 /// The log target of the exports' lines.
 const TARGET: &str = "reims_vgpu_vulkan::rt_platform";
@@ -88,22 +93,24 @@ pub(super) struct Exported {
     offset: u64,
 }
 
-/// Whether the process refused an exportable buffer yet.
-static REFUSED_SAID: AtomicBool = AtomicBool::new(false);
-
 /// Counts rt's refusal `why` of an exportable buffer for `sel` ([`EXPORT_REFUSED_CODE`]); the
-/// process's first writes its line.
+/// first of each kind of `why` writes its line, the rest at debug (docs/conventions.md).
 fn refused(sel: &'static str, why: &dyn std::fmt::Display) {
     crate::answer::count_kind(EXPORT_REFUSED_CODE);
-    if !REFUSED_SAID.swap(true, Ordering::Relaxed) {
-        log::warn!(
-            target: TARGET,
-            kind:% = EXPORT_REFUSED_CODE;
-            "{sel}: metal2vulkan-runtime makes no exportable buffer ({why}); the buffer is made as \
-             any other, and the host's video lands its pictures another way \
-             ({EXPORT_REFUSED_CODE}), counted from here"
-        );
-    }
+    log::warn!(
+        target: TARGET,
+        kind:% = why;
+        "{sel}: metal2vulkan-runtime makes no exportable buffer ({why}); the buffer is made as \
+         any other, and the host's video lands its pictures another way \
+         ({EXPORT_REFUSED_CODE}), counted from here"
+    );
+}
+
+/// Counts rt's refusal `error` of an exportable buffer for `sel` as [`refused`] does, the error
+/// said with its class first, which is then its line's kind ([`classed`]): two errors of one class
+/// that differ by a value are one kind.
+fn refused_by_rt(sel: &'static str, error: &rt::Error) {
+    refused(sel, &classed(error));
 }
 
 /// The offset in a block at which a buffer starts whose byte `aligned_byte` lies on a multiple
@@ -210,14 +217,14 @@ fn memory(
     let (block, export) = match made {
         Ok(made) => made,
         Err(error) => {
-            refused(sel, &error);
+            refused_by_rt(sel, &error);
             return None;
         }
     };
     let made = match device.rt().new_buffer(block.id, offset, length, Some(0)) {
         Ok(made) => made,
         Err(error) => {
-            refused(sel, &error);
+            refused_by_rt(sel, &error);
             return None;
         }
     };
@@ -233,7 +240,9 @@ fn memory(
 
 impl Exported {
     /// The memory as a new fd of `handle`'s kind, with what an import names, for a buffer of
-    /// `length` bytes; `Err` says why not: an export of another kind, or a failed `dup`.
+    /// `length` bytes, once the block's making has completed (the module's docs, "The ready
+    /// point"); `Err` says why not: an export of another kind, a failed ready wait, or a failed
+    /// `dup`.
     pub(super) fn export(
         &self,
         handle: rt::ExportHandle,
@@ -245,6 +254,8 @@ impl Exported {
                 self.handle
             ));
         }
+        (self.block.wait_until_ready())
+            .map_err(|error| format!("the exported block's ready wait: {}", classed(&error)))?;
         let fd =
             (self.fd.try_clone()).map_err(|error| format!("a new fd of the export: {error}"))?;
         Ok(ExportedMemory {
@@ -289,6 +300,70 @@ mod tests {
             .map_or(0, |(_, n)| n)
     }
 
+    /// Each refused exportable buffer is counted ([`EXPORT_REFUSED_CODE`]), and the first of each
+    /// kind of rt's why is logged at WARN, the rest at debug (docs/conventions.md): two whys of
+    /// two kinds twice each make two lines.
+    #[test]
+    fn each_refused_export_is_counted_and_logged_once_a_kind() {
+        use std::sync::Arc;
+
+        use crate::core::logging;
+        use crate::core::sync::Mutex;
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        assert!(logging::set_hook(
+            log::LevelFilter::Warn,
+            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+        ));
+        let before = counted(EXPORT_REFUSED_CODE);
+        let sel = "newBufferWithLength:options:";
+        for _ in 0..2 {
+            refused(sel, &"the device exports no opaque fd");
+            refused(sel, &"no memory type holds the buffer");
+        }
+        logging::clear_hook();
+        assert_eq!(counted(EXPORT_REFUSED_CODE) - before, 4);
+        let lines = lines.lock().clone();
+        let said = (lines.iter())
+            .filter(|line| line.contains("makes no exportable buffer ("))
+            .count();
+        assert_eq!(said, 2, "{lines:?}");
+    }
+
+    /// rt's refusals of one class that differ by a value, the handle asked for, are one kind: the
+    /// first logged at WARN, the next at debug, both counted
+    #[test]
+    fn rt_s_refusals_of_one_class_are_one_kind() {
+        use std::sync::Arc;
+
+        use crate::core::logging;
+        use crate::core::sync::Mutex;
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        assert!(logging::set_hook(
+            log::LevelFilter::Warn,
+            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+        ));
+        let before = counted(EXPORT_REFUSED_CODE);
+        let sel = "newBufferWithLength:options:";
+        let no_export = |handle| rt::Error::Limit(rt::Limit::NoExport { handle });
+        refused_by_rt(sel, &no_export(rt::ExportHandle::OpaqueFd));
+        refused_by_rt(sel, &no_export(rt::ExportHandle::DmaBuf));
+        logging::clear_hook();
+        assert_eq!(counted(EXPORT_REFUSED_CODE) - before, 2);
+        let lines = lines.lock().clone();
+        let said: Vec<_> = (lines.iter())
+            .filter(|line| line.contains("makes no exportable buffer ("))
+            .collect();
+        assert_eq!(said.len(), 1, "{lines:?}");
+        assert!(
+            said[0].contains("(Limit-NoExport; the device exports no OpaqueFd)"),
+            "{said:?}"
+        );
+    }
+
     /// An exported buffer of `length` bytes is kept by a lost device's walk by its block's number
     /// and its offset in it, rt's, as rt's fault line names the block, with no range or block of
     /// its own (`super::super::fault::buffer_parts`).
@@ -306,12 +381,13 @@ mod tests {
     /// Exportable buffers on the GPU the test holds, where its device exports an opaque fd: a
     /// Private buffer of the asked length at a GPU address, its byte 32 on a multiple of 256
     /// bytes of its memory where asked; each export a new fd of the dedicated allocation, which
-    /// holds the buffer, none as a dma-buf; the acquire taken. No address of its block goes out
-    /// at the make or to the fault history, which takes none of it (rt's count of the exported
-    /// blocks addressed stays), until its `gpuAddress` is read, which counts its block. A plain
-    /// buffer exports nothing and takes no acquire, and its fault address is its `gpuAddress`;
-    /// options of other storage are declined uncounted. Where the device exports no opaque fd, the
-    /// refusal is counted and the make answers `None`.
+    /// holds the buffer, once the block's making has completed (rt's ready wait, counted), none as
+    /// a dma-buf; the acquire taken. No address of its block goes out at the make or to the fault
+    /// history, which takes none of it (rt's count of the exported blocks addressed stays), until
+    /// its `gpuAddress` is read, which counts its block. A plain buffer exports nothing and takes
+    /// no acquire, and its fault address is its `gpuAddress`; options of other storage are
+    /// declined uncounted. Where the device exports no opaque fd, the refusal is counted and the
+    /// make answers `None`.
     #[test]
     fn exportable_buffers_on_vulkan() {
         use std::os::fd::AsRawFd as _;
@@ -337,8 +413,15 @@ mod tests {
         assert_ne!(buffer.gpu_address(), 0);
         assert_eq!(addressed() - before, 1, "the buffer's address read");
         assert_eq!(buffer.fault_address(), None);
+        let waits = || device.rt().counters().metrics().surface_waits;
+        let waited = waits();
         let first = buffer.export_memory().expect("an export");
         let second = buffer.export_memory().expect("another");
+        assert_eq!(
+            waits() - waited,
+            2,
+            "each export waits for the block's making"
+        );
         assert_ne!(first.fd.as_raw_fd(), second.fd.as_raw_fd());
         assert_eq!((first.offset + 32) % 256, 0);
         assert_eq!(first.offset, 224);
@@ -349,6 +432,11 @@ mod tests {
             (first.offset, first.allocation_size)
         );
         assert!(buffer.export_dma_buf().is_err());
+        assert_eq!(
+            waits() - waited,
+            2,
+            "an export of another kind waits for nothing"
+        );
         assert_eq!(buffer.external_write_done(), Ok(()));
         let unaligned = device.new_exportable_buffer_of_length(on, 4096, 0x20, None);
         let unaligned = unaligned

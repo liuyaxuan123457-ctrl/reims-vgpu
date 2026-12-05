@@ -191,6 +191,19 @@
 //! [`RESOLVES_CODE`]: on a device that resolves in place, where the copies and the images stay 0,
 //! it is what shows that a boot's resolves ran.
 //!
+//! **Its plane stand-ins.** A pass that mixes a surface plane whose `LINEAR` tiling renders only
+//! through `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV` with another attachment renders or
+//! resolves into a stand-in in the plane's place, an optimal image rt makes at the first such pass,
+//! at most one for each format of the plane, and frees with the plane. As the pass begins rt copies
+//! its render area from the plane into the stand-in for each such attachment that loads, and as it
+//! ends back into the plane for each that stores and each resolve into a plane: copies Metal does
+//! not make (`Metrics::plane_copies_in`, `plane_copies_out`, and their bytes,
+//! `plane_copy_in_bytes`, `plane_copy_out_bytes`, which count in `bytes_copied` too). The counts
+//! line carries all four as amounts, [`PLANE_COPIES_IN_CODE`], [`PLANE_COPY_IN_BYTES_CODE`],
+//! [`PLANE_COPIES_OUT_CODE`] and [`PLANE_COPY_OUT_BYTES_CODE`], so a boot's line says whether such
+//! passes ran through stand-ins, and the stand-ins go to it at their highest (below). On a device
+//! whose `LINEAR` tiling renders the plane's format rt makes none, and all six stay 0.
+//!
 //! **Its partial-threadgroups variant's grids.** A kernel that observes its threadgroup
 //! partition runs its whole grids (`dispatchThreads` of whole threadgroups,
 //! `dispatchThreadgroups`) and its indirect dispatches on its plain module at their own
@@ -310,6 +323,23 @@
 //! and makes neither call, and all five stay 0: only metal2vulkan's test-only view
 //! (`--cfg m2v_shared_view`), which this build never sets, makes the calls on such a device.
 //!
+//! **Its restoring makes' waits.** A make of a texture in place over host memory's import that
+//! copies the bytes under the texture out and back (`super::buffer`'s `RestoreFence`, a restoring
+//! make) waits twice: a fenced make for the GPU work already submitted, before the fence's
+//! `before`, then, inside the span, for the batch that carries its restore, which holds the GPU
+//! work submitted ahead of it on the one queue, and, where an upload of that batch uses memory
+//! another API shares, the first part of a group submitted with it. rt counts each such make once
+//! its wait returned (`Metrics::restoring_makes`), its first wait's nanoseconds
+//! (`restoring_make_drain_nanos`), its wait for the restore's nanoseconds
+//! (`restoring_make_wait_nanos`) and the submissions not yet seen complete as that wait began
+//! (`restoring_make_wait_submissions`), and, of the makes whose restore went ahead of a group's
+//! command buffers in uploads that use memory another API shares, the makes
+//! (`restoring_makes_shared`) and their waits' nanoseconds (`restoring_make_shared_wait_nanos`).
+//! The counts line carries all six as amounts, [`RESTORING_MAKES_CODE`],
+//! [`RESTORING_MAKE_DRAIN_NS_CODE`], [`RESTORING_MAKE_WAIT_NS_CODE`],
+//! [`RESTORING_MAKE_WAIT_SUBMISSIONS_CODE`], [`RESTORING_MAKES_SHARED_CODE`] and
+//! [`RESTORING_MAKE_SHARED_WAIT_NS_CODE`], so a boot's line says what a restore span waited for.
+//!
 //! **Its memory at its highest.** Four of rt's gauges split the device memory a device holds past
 //! its places and blocks: the preprocess regions executions of indirect command buffers hold
 //! (`Gauges::preprocess_used_bytes`) and those kept idle for the next (`preprocess_idle_bytes`),
@@ -318,17 +348,18 @@
 //! `VkPipelineCache` (`pipeline_cache_bytes`), which rt measures at its seed and when its reaper
 //! last looked, once creation was quiet, and which falls when the reaper replaces a cache past 128
 //! MiB with a fresh one. Two more are the resolve images a device holds (`resolve_images`) and the
-//! bytes of their memory (`resolve_image_bytes`). Two are the compiled kernels alive (`kernels`),
-//! each the translation of one compute pipeline content with its shader modules and their
-//! `VkPipeline`s, which lives while a state or the device's map of compiled contents holds it, and
-//! that map's entries, compute and render together, at most 1,024 (`kernel_entries`). The last
-//! three are those kernels' `VkPipeline`s, each of one workgroup size, threadgroup memory lengths,
-//! imageblock size and tiles, of which a module keeps the 8 it made first and the 56 dispatched
-//! last past them, beside those that work not yet retired held at its last make
-//! (`kernel_variants`), the variants of sampler states bound with LOD clamps of their own, at
-//! most 4,000 (`lod_clamp_variants`), and the runs of level elements textures hold, at most 4,096
-//! (`level_elements`, above). A gauge rises and falls, so the counts line carries the
-//! highest each reached at a look, `rt-<gauge>-most` ([`highest_gauges`]), as an amount risen to it
+//! bytes of their memory (`resolve_image_bytes`), and two the plane stand-ins it holds
+//! (`plane_stand_ins`, above) and the bytes of theirs (`plane_stand_in_bytes`). Two are the
+//! compiled kernels alive (`kernels`), each the translation of one compute pipeline content with
+//! its shader modules and their `VkPipeline`s, which lives while a state or the device's map of
+//! compiled contents holds it, and that map's entries, compute and render together, at most 1,024
+//! (`kernel_entries`). The last three are those kernels' `VkPipeline`s, each of one workgroup size,
+//! threadgroup memory lengths, imageblock size and tiles, of which a module keeps the 8 it made
+//! first and the 56 dispatched last past them, beside those that work not yet retired held at its
+//! last make (`kernel_variants`), the variants of sampler states bound with LOD clamps of their
+//! own, at most 4,000 (`lod_clamp_variants`), and the runs of level elements textures hold, at most
+//! 4,096 (`level_elements`, above). A gauge rises and falls, so the counts line carries the highest
+//! each reached at a look, `rt-<gauge>-most` ([`highest_gauges`]), as an amount risen to it
 //! ([`note_gauges`]): the in-run highest, to within the looks. The gauges' thread looks every 5 s
 //! from the process's first device's open on, whether or not its lines are in the log
 //! (`super::gauge_log`); so do the counts' folds ([`fold_metrics`]: a guest device's reset, after
@@ -346,7 +377,7 @@ use ash::vk;
 use metal2vulkan_runtime as rt;
 
 use crate::core::platform::caps::{DeviceCaps, IdentityCaps, SAMPLE_COUNTS};
-use crate::core::platform::device::{GpuDevice, NoCopyDeallocator};
+use crate::core::platform::device::{GpuDevice, NoCopyDeallocator, SettleBounds, Settled};
 use crate::core::platform::host_range::HostRange;
 use crate::core::platform::stage::StageFills;
 use crate::core::platform::types::{
@@ -510,6 +541,33 @@ pub const SHARED_INVALIDATED_BYTES_CODE: &str = "rt-shared-invalidated-bytes";
 /// work goes on as after a success.
 pub const SHARED_COHERENCE_FAILURES_CODE: &str = "rt-shared-coherence-failures";
 
+/// The code of rt's makes of a texture in place over host memory that copied the bytes under it
+/// out and back, each counted once its wait returned (`Metrics::restoring_makes`), an amount on
+/// the counts line ([`fold_metrics`]; the module's docs, "Its restoring makes' waits").
+pub const RESTORING_MAKES_CODE: &str = "rt-restoring-makes";
+
+/// The code of those makes' waits for the GPU work already submitted, before their fence's
+/// `before`, in nanoseconds in all (`Metrics::restoring_make_drain_nanos`).
+pub const RESTORING_MAKE_DRAIN_NS_CODE: &str = "rt-restoring-make-drain-ns";
+
+/// The code of those makes' waits for the batch that carries their restore, inside the span, in
+/// nanoseconds in all (`Metrics::restoring_make_wait_nanos`).
+pub const RESTORING_MAKE_WAIT_NS_CODE: &str = "rt-restoring-make-wait-ns";
+
+/// The code of rt's submissions not yet seen complete as each of those waits began, in all
+/// (`Metrics::restoring_make_wait_submissions`): more than one for a make where work was
+/// submitted ahead of its restore's batch.
+pub const RESTORING_MAKE_WAIT_SUBMISSIONS_CODE: &str = "rt-restoring-make-wait-submissions";
+
+/// The code of those makes whose restore went ahead of a group's command buffers in uploads that
+/// use memory another API shares, so that their wait held the group's first part too
+/// (`Metrics::restoring_makes_shared`).
+pub const RESTORING_MAKES_SHARED_CODE: &str = "rt-restoring-makes-shared";
+
+/// The code of those makes' waits for their restore, in nanoseconds in all
+/// (`Metrics::restoring_make_shared_wait_nanos`).
+pub const RESTORING_MAKE_SHARED_WAIT_NS_CODE: &str = "rt-restoring-make-shared-wait-ns";
+
 /// The code of the exported blocks a public call handed out a device address in, each counted at
 /// the first, which a block's make never is (`Metrics::exported_blocks_addressed`), an amount on
 /// the counts line ([`fold_metrics`]).
@@ -557,6 +615,22 @@ pub const RESOLVE_COPIES_CODE: &str = "rt-resolve-copies";
 /// The code of the bytes of those copies (`Metrics::resolve_copy_bytes`), an amount on the counts
 /// line ([`fold_metrics`]).
 pub const RESOLVE_COPY_BYTES_CODE: &str = "rt-resolve-copy-bytes";
+
+/// The code of the copies of a surface plane into its stand-in as a pass that renders through the
+/// stand-in begins (`Metrics::plane_copies_in`), an amount on the counts line ([`fold_metrics`]).
+pub const PLANE_COPIES_IN_CODE: &str = "rt-plane-copies-in";
+
+/// The code of the bytes of those copies (`Metrics::plane_copy_in_bytes`), an amount on the counts
+/// line ([`fold_metrics`]).
+pub const PLANE_COPY_IN_BYTES_CODE: &str = "rt-plane-copy-in-bytes";
+
+/// The code of the copies of a plane's stand-in back into the plane as such a pass ends
+/// (`Metrics::plane_copies_out`), an amount on the counts line ([`fold_metrics`]).
+pub const PLANE_COPIES_OUT_CODE: &str = "rt-plane-copies-out";
+
+/// The code of the bytes of those copies (`Metrics::plane_copy_out_bytes`), an amount on the
+/// counts line ([`fold_metrics`]).
+pub const PLANE_COPY_OUT_BYTES_CODE: &str = "rt-plane-copy-out-bytes";
 
 /// The code of the dispatches of whole threadgroups, direct and indirect, that ran a kernel's
 /// partial-threadgroups variant (`Metrics::partial_variant_whole_grids`), an amount on the counts
@@ -645,6 +719,14 @@ pub const RESOLVE_IMAGES_MOST_CODE: &str = "rt-resolve-images-most";
 /// (`Gauges::resolve_image_bytes`, [`note_gauges`]).
 pub const RESOLVE_IMAGE_BYTES_MOST_CODE: &str = "rt-resolve-image-bytes-most";
 
+/// The code of the most plane stand-ins a device held at a look (`Gauges::plane_stand_ins`,
+/// [`note_gauges`]).
+pub const PLANE_STAND_INS_MOST_CODE: &str = "rt-plane-stand-ins-most";
+
+/// The code of the most bytes of the plane stand-ins' memory at a look
+/// (`Gauges::plane_stand_in_bytes`, [`note_gauges`]).
+pub const PLANE_STAND_IN_BYTES_MOST_CODE: &str = "rt-plane-stand-in-bytes-most";
+
 /// The code of the most compiled kernels alive at a look (`Gauges::kernels`, [`note_gauges`]):
 /// those a state holds and those only the device's map of compiled contents holds.
 pub const KERNELS_MOST_CODE: &str = "rt-kernels-most";
@@ -667,7 +749,7 @@ pub const LOD_CLAMP_VARIANTS_MOST_CODE: &str = "rt-lod-clamp-variants-most";
 pub const LEVEL_ELEMENTS_MOST_CODE: &str = "rt-level-elements-most";
 
 /// The gauges the counts line carries at their highest ([`highest_gauges`]).
-const HIGHEST_GAUGES: usize = 12;
+const HIGHEST_GAUGES: usize = 14;
 
 /// The highest of each of [`highest_gauges`]'s gauges a look saw, in its order, over the
 /// process's devices.
@@ -675,8 +757,8 @@ static GAUGES_HIGHEST: crate::core::sync::Mutex<[u64; HIGHEST_GAUGES]> =
     crate::core::sync::Mutex::new([0; HIGHEST_GAUGES]);
 
 /// The over-copy metrics the counts line and the trace's `rtcounts` carry ([`over_copy_counts`]):
-/// the over-copies and their bytes, those over an imported block, and the 12 causes' pairs.
-pub(super) const OVER_COPY_METRICS: usize = 4 + 2 * 12;
+/// the over-copies and their bytes, those over an imported block, and the 14 causes' pairs.
+pub(super) const OVER_COPY_METRICS: usize = 4 + 2 * 14;
 
 /// The metrics the counts line carries ([`folded_counts`]): the over-copy metrics, then the
 /// command buffers held for room, the cache writes dropped, the cache bytes written, the
@@ -687,17 +769,20 @@ pub(super) const OVER_COPY_METRICS: usize = 4 + 2 * 12;
 /// replaced, the cache's writes skipped past its bound, the reaper's looks at it skipped and the
 /// creations made before its seed, the dispatches that ran an emulated-SIMD-group module, the
 /// compiled contents a state's make dropped, the resolves of multisample attachments, the copies
-/// out of resolve images and their bytes, the whole grids and the ragged grids that ran a
-/// partial-threadgroups variant, the dispatches that wrote a view through its image's extended
-/// storage usage, the submissions that handed Direct3D 11 planes over, the dispatches and draws
-/// that pushed a storage texture's level fields, the heap textures moved out of the undefined
+/// out of resolve images and their bytes, the copies into plane stand-ins and out of them and
+/// their bytes, the whole grids and the ragged grids that ran a partial-threadgroups variant, the
+/// dispatches that wrote a view through its image's extended storage usage, the submissions that
+/// handed Direct3D 11 planes over, the dispatches and draws that pushed a storage texture's level
+/// fields, the heap textures moved out of the undefined
 /// layout, the draws that read an attachment of their own pass through the feedback loop, the
 /// copies into attachments' shadows on a device without it and their bytes, the draws of stencil
 /// output by bits, the main pipelines the states' finishes made and their nanoseconds, the
 /// first-use waits for an unfinished main pipeline and their nanoseconds, the over-copies of a
-/// kind rt kept none of, and the flushes and invalidates of Shared memory, their bytes and the
-/// calls that failed.
-const FOLDED_METRICS: usize = OVER_COPY_METRICS + 44;
+/// kind rt kept none of, the flushes and invalidates of Shared memory, their bytes and the calls
+/// that failed, and the restoring makes, their two waits' nanoseconds, the submissions their
+/// waits began behind, and those of them whose restore rode uploads of shared memory and their
+/// waits' nanoseconds.
+const FOLDED_METRICS: usize = OVER_COPY_METRICS + 54;
 
 /// The metrics the counts line carries at their highest ([`highest_metrics`]): rt's maxima since
 /// a device was made.
@@ -727,18 +812,19 @@ static OVER_COPY_KINDS_LOGGED: crate::core::sync::Mutex<Vec<rt::OverCopyKind>> =
 /// first-use waits, its exported blocks addressed, its pipeline caches replaced and cache writes
 /// skipped past their bound, its reaper's looks at the cache skipped, its creations before the
 /// seed, its emulated-SIMD-group dispatches, its dropped makes, its resolves, its resolve copies,
-/// its whole and ragged grids on a partial-threadgroups variant, its dispatches that wrote views
-/// through an extended usage, its submissions that handed Direct3D 11 planes over, its dispatches
-/// and draws that pushed level fields, its heap textures' moves out of the undefined layout, its
-/// draws' reads of their own attachments through the feedback loop and its copies into the
-/// attachments' shadows on a device without it, its draws of stencil output by bits, its states'
-/// finishes and their waits, its over-copies of a kind rt kept none of and its flushes and
-/// invalidates of Shared memory rose by since the last fold ([`folded_counts`]), so the counts
-/// line carries their totals, then its maxima ([`note_highest_metrics`]) and its gauges
-/// ([`note_gauges`]) at their highest, and logs its over-copies' kinds the process had not logged
-/// ([`note_over_copy_kinds`]) (the module's docs). Nothing of rt's before the device is made.
-/// First it counts the dispatches the rt platform's compute encoders encoded since the last fold
-/// (`super::compute::fold_dispatches`).
+/// its copies into and out of plane stand-ins, its whole and ragged grids on a partial-threadgroups
+/// variant, its dispatches that wrote views through an extended usage, its submissions that handed
+/// Direct3D 11 planes over, its dispatches and draws that pushed level fields, its heap textures'
+/// moves out of the undefined layout, its draws' reads of their own attachments through the
+/// feedback loop and its copies into the attachments' shadows on a device without it, its draws of
+/// stencil output by bits, its states' finishes and their waits, its over-copies of a kind rt kept
+/// none of, its flushes and invalidates of Shared memory and its restoring makes and their waits
+/// rose by since the last fold
+/// ([`folded_counts`]), so the counts line carries their totals, then its maxima
+/// ([`note_highest_metrics`]) and its gauges ([`note_gauges`]) at their highest, and logs its
+/// over-copies' kinds the process had not logged ([`note_over_copy_kinds`]) (the module's docs).
+/// Nothing of rt's before the device is made. First it counts the dispatches the rt platform's
+/// compute encoders encoded since the last fold (`super::compute::fold_dispatches`).
 pub fn fold_metrics() {
     super::compute::fold_dispatches();
     let (metrics, gauges, kinds) = {
@@ -788,16 +874,17 @@ pub(super) fn note_gauges(g: &rt::Gauges) {
     raise_to(&mut GAUGES_HIGHEST.lock(), highest_gauges(g));
 }
 
-/// The gauges of `g` the counts line carries at their highest, each with its code: the
-/// preprocess regions used ([`PREPROCESS_USED_MOST_CODE`]) and idle
-/// ([`PREPROCESS_IDLE_MOST_CODE`]), the texture blocks held ([`TEXTURE_BLOCK_HELD_MOST_CODE`]),
-/// the Private blocks taken ([`PRIVATE_TAKE_MOST_CODE`]), the pipeline cache's data
-/// ([`PIPELINE_CACHE_MOST_CODE`]), the resolve images ([`RESOLVE_IMAGES_MOST_CODE`]) and their
-/// memory ([`RESOLVE_IMAGE_BYTES_MOST_CODE`]), the compiled kernels alive ([`KERNELS_MOST_CODE`])
-/// and the entries of the map of compiled contents ([`KERNEL_ENTRIES_MOST_CODE`]), the kernels'
-/// `VkPipeline`s ([`KERNEL_VARIANTS_MOST_CODE`]), the sampler states' LOD clamp variants
-/// ([`LOD_CLAMP_VARIANTS_MOST_CODE`]), and the runs of level elements textures hold
-/// ([`LEVEL_ELEMENTS_MOST_CODE`]).
+/// The gauges of `g` the counts line carries at their highest, each with its code: the preprocess
+/// regions used ([`PREPROCESS_USED_MOST_CODE`]) and idle ([`PREPROCESS_IDLE_MOST_CODE`]), the
+/// texture blocks held ([`TEXTURE_BLOCK_HELD_MOST_CODE`]), the Private blocks taken
+/// ([`PRIVATE_TAKE_MOST_CODE`]), the pipeline cache's data ([`PIPELINE_CACHE_MOST_CODE`]), the
+/// resolve images ([`RESOLVE_IMAGES_MOST_CODE`]) and their memory
+/// ([`RESOLVE_IMAGE_BYTES_MOST_CODE`]), the plane stand-ins ([`PLANE_STAND_INS_MOST_CODE`]) and
+/// their memory ([`PLANE_STAND_IN_BYTES_MOST_CODE`]), the compiled kernels alive
+/// ([`KERNELS_MOST_CODE`]) and the entries of the map of compiled contents
+/// ([`KERNEL_ENTRIES_MOST_CODE`]), the kernels' `VkPipeline`s ([`KERNEL_VARIANTS_MOST_CODE`]), the
+/// sampler states' LOD clamp variants ([`LOD_CLAMP_VARIANTS_MOST_CODE`]), and the runs of level
+/// elements textures hold ([`LEVEL_ELEMENTS_MOST_CODE`]).
 fn highest_gauges(g: &rt::Gauges) -> [(&'static str, u64); HIGHEST_GAUGES] {
     [
         (PREPROCESS_USED_MOST_CODE, g.preprocess_used_bytes),
@@ -807,6 +894,8 @@ fn highest_gauges(g: &rt::Gauges) -> [(&'static str, u64); HIGHEST_GAUGES] {
         (PIPELINE_CACHE_MOST_CODE, g.pipeline_cache_bytes),
         (RESOLVE_IMAGES_MOST_CODE, g.resolve_images),
         (RESOLVE_IMAGE_BYTES_MOST_CODE, g.resolve_image_bytes),
+        (PLANE_STAND_INS_MOST_CODE, g.plane_stand_ins),
+        (PLANE_STAND_IN_BYTES_MOST_CODE, g.plane_stand_in_bytes),
         (KERNELS_MOST_CODE, g.kernels),
         (KERNEL_ENTRIES_MOST_CODE, g.kernel_entries),
         (KERNEL_VARIANTS_MOST_CODE, g.kernel_variants),
@@ -910,37 +999,44 @@ fn over_copy_kind_line(
 /// ([`CACHE_BYTES_WRITTEN_CODE`]), the translations ([`TRANSLATIONS_CODE`]), the translations
 /// loaded ([`TRANSLATIONS_LOADED_CODE`]), the translator's nanoseconds ([`TRANSLATION_NS_CODE`]),
 /// the `VkPipeline`s made ([`PIPELINES_CREATED_CODE`]) and the driver's nanoseconds making them
-/// ([`PIPELINE_CREATION_NS_CODE`]), the render records read ([`RENDER_RECORDS_READ_CODE`])
-/// and stale ([`RENDER_RECORDS_STALE_CODE`]), the render pipelines made with a stage past the
-/// kernels' bound ([`RENDER_MAKES_PAST_KERNEL_BOUND_CODE`]), the compute dispatches' first-use
-/// waits ([`FIRST_USE_WAITS_CODE`]) and their nanoseconds ([`FIRST_USE_WAIT_NS_CODE`]), the
-/// exported blocks whose address went out ([`EXPORTED_BLOCKS_ADDRESSED_CODE`]), the pipeline
-/// caches replaced ([`PIPELINE_CACHES_REPLACED_CODE`]) and the cache's writes skipped
-/// ([`PIPELINE_CACHE_WRITES_SKIPPED_CODE`]) past its bound, the reaper's looks at the cache
-/// skipped ([`PIPELINE_CACHE_LOOKS_SKIPPED_CODE`]), the creations made before the cache's seed
+/// ([`PIPELINE_CREATION_NS_CODE`]), the render records read ([`RENDER_RECORDS_READ_CODE`]) and
+/// stale ([`RENDER_RECORDS_STALE_CODE`]), the render pipelines made with a stage past the kernels'
+/// bound ([`RENDER_MAKES_PAST_KERNEL_BOUND_CODE`]), the compute dispatches' first-use waits
+/// ([`FIRST_USE_WAITS_CODE`]) and their nanoseconds ([`FIRST_USE_WAIT_NS_CODE`]), the exported
+/// blocks whose address went out ([`EXPORTED_BLOCKS_ADDRESSED_CODE`]), the pipeline caches replaced
+/// ([`PIPELINE_CACHES_REPLACED_CODE`]) and the cache's writes skipped
+/// ([`PIPELINE_CACHE_WRITES_SKIPPED_CODE`]) past its bound, the reaper's looks at the cache skipped
+/// ([`PIPELINE_CACHE_LOOKS_SKIPPED_CODE`]), the creations made before the cache's seed
 /// ([`CREATIONS_BEFORE_SEED_CODE`]), the dispatches that ran an emulated-SIMD-group module
 /// ([`EMULATED_SIMDGROUP_DISPATCHES_CODE`]), the compiled contents a state's make dropped
 /// ([`KERNEL_MAKES_DROPPED_CODE`]), the resolves of multisample attachments ([`RESOLVES_CODE`]),
 /// the copies out of resolve images ([`RESOLVE_COPIES_CODE`]) and their bytes
-/// ([`RESOLVE_COPY_BYTES_CODE`]), the whole grids ([`PARTIAL_VARIANT_WHOLE_GRIDS_CODE`]) and the
-/// ragged grids ([`PARTIAL_VARIANT_RAGGED_GRIDS_CODE`]) that ran a partial-threadgroups variant,
-/// the dispatches that wrote a view through its image's extended storage usage
+/// ([`RESOLVE_COPY_BYTES_CODE`]), the copies into plane stand-ins ([`PLANE_COPIES_IN_CODE`]) and
+/// their bytes ([`PLANE_COPY_IN_BYTES_CODE`]) and out of them ([`PLANE_COPIES_OUT_CODE`]) and their
+/// bytes ([`PLANE_COPY_OUT_BYTES_CODE`]), the whole grids ([`PARTIAL_VARIANT_WHOLE_GRIDS_CODE`])
+/// and the ragged grids ([`PARTIAL_VARIANT_RAGGED_GRIDS_CODE`]) that ran a partial-threadgroups
+/// variant, the dispatches that wrote a view through its image's extended storage usage
 /// ([`EXTENDED_VIEW_DISPATCHES_CODE`]), the submissions that handed Direct3D 11 planes over
 /// ([`D3D11_PLANE_SUBMISSIONS_CODE`]) and those of them that were parts of a group sent member by
 /// member ([`D3D11_PLANE_PARTS_CODE`]), the dispatches and draws that pushed a storage texture's
 /// level fields ([`LEVEL_FIELD_COMMANDS_CODE`]), the heap textures moved out of the undefined
 /// layout ([`HEAP_MOVES_CODE`]), the draws that read an attachment of their own pass through the
-/// feedback loop ([`ATTACHMENT_LOOP_READS_CODE`]), the copies into attachments' shadows on a
-/// device without it ([`ATTACHMENT_READ_COPIES_CODE`]) and their bytes
+/// feedback loop ([`ATTACHMENT_LOOP_READS_CODE`]), the copies into attachments' shadows on a device
+/// without it ([`ATTACHMENT_READ_COPIES_CODE`]) and their bytes
 /// ([`ATTACHMENT_READ_COPY_BYTES_CODE`]), the draws of stencil output by bits
 /// ([`STENCIL_BIT_DRAWS_CODE`]), the main pipelines the states' finishes made
 /// ([`FINISHED_PIPELINES_CODE`]) and their nanoseconds ([`FINISHED_PIPELINE_NS_CODE`]), the
 /// first-use waits for an unfinished main pipeline ([`UNFINISHED_WAITS_CODE`]) and their
 /// nanoseconds ([`UNFINISHED_WAIT_NS_CODE`]), the over-copies of a kind rt kept none of
-/// ([`OVER_COPIES_UNKEPT_KIND_CODE`]), and the flushes of Shared memory
-/// ([`SHARED_FLUSHES_CODE`]) and their bytes ([`SHARED_FLUSHED_BYTES_CODE`]), its invalidates
-/// ([`SHARED_INVALIDATES_CODE`]) and their bytes ([`SHARED_INVALIDATED_BYTES_CODE`]), and those
-/// calls that failed ([`SHARED_COHERENCE_FAILURES_CODE`]).
+/// ([`OVER_COPIES_UNKEPT_KIND_CODE`]), and the flushes of Shared memory ([`SHARED_FLUSHES_CODE`])
+/// and their bytes ([`SHARED_FLUSHED_BYTES_CODE`]), its invalidates ([`SHARED_INVALIDATES_CODE`])
+/// and their bytes ([`SHARED_INVALIDATED_BYTES_CODE`]), and those calls that failed
+/// ([`SHARED_COHERENCE_FAILURES_CODE`]), and the restoring makes ([`RESTORING_MAKES_CODE`]), their
+/// waits for the GPU work already submitted ([`RESTORING_MAKE_DRAIN_NS_CODE`]) and for their
+/// restore ([`RESTORING_MAKE_WAIT_NS_CODE`]) in nanoseconds, the submissions those waits began
+/// behind ([`RESTORING_MAKE_WAIT_SUBMISSIONS_CODE`]), and the makes whose restore rode uploads of
+/// memory another API shares ([`RESTORING_MAKES_SHARED_CODE`]) and their waits' nanoseconds
+/// ([`RESTORING_MAKE_SHARED_WAIT_NS_CODE`]).
 fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
     let over = over_copy_counts(m);
     let more = [
@@ -979,6 +1075,10 @@ fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
         (RESOLVES_CODE, m.resolves),
         (RESOLVE_COPIES_CODE, m.resolve_copies),
         (RESOLVE_COPY_BYTES_CODE, m.resolve_copy_bytes),
+        (PLANE_COPIES_IN_CODE, m.plane_copies_in),
+        (PLANE_COPY_IN_BYTES_CODE, m.plane_copy_in_bytes),
+        (PLANE_COPIES_OUT_CODE, m.plane_copies_out),
+        (PLANE_COPY_OUT_BYTES_CODE, m.plane_copy_out_bytes),
         (
             PARTIAL_VARIANT_WHOLE_GRIDS_CODE,
             m.partial_variant_whole_grids,
@@ -1009,6 +1109,18 @@ fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
         (SHARED_INVALIDATES_CODE, m.shared_invalidates),
         (SHARED_INVALIDATED_BYTES_CODE, m.shared_invalidated_bytes),
         (SHARED_COHERENCE_FAILURES_CODE, m.shared_coherence_failures),
+        (RESTORING_MAKES_CODE, m.restoring_makes),
+        (RESTORING_MAKE_DRAIN_NS_CODE, m.restoring_make_drain_nanos),
+        (RESTORING_MAKE_WAIT_NS_CODE, m.restoring_make_wait_nanos),
+        (
+            RESTORING_MAKE_WAIT_SUBMISSIONS_CODE,
+            m.restoring_make_wait_submissions,
+        ),
+        (RESTORING_MAKES_SHARED_CODE, m.restoring_makes_shared),
+        (
+            RESTORING_MAKE_SHARED_WAIT_NS_CODE,
+            m.restoring_make_shared_wait_nanos,
+        ),
     ];
     std::array::from_fn(|i| match i.checked_sub(OVER_COPY_METRICS) {
         None => over[i],
@@ -1036,6 +1148,7 @@ pub(super) fn over_copy_counts(m: &rt::Metrics) -> [(&'static str, u64); OVER_CO
     }
     by_cause!(
         "host-memory" over_copies_host_memory over_copy_bytes_host_memory,
+        "host-memory-restore" over_copies_host_memory_restore over_copy_bytes_host_memory_restore,
         "dma-buf" over_copies_dma_buf over_copy_bytes_dma_buf,
         "dma-bufs" over_copies_dma_bufs over_copy_bytes_dma_bufs,
         "dedicated" over_copies_dedicated over_copy_bytes_dedicated,
@@ -1047,6 +1160,7 @@ pub(super) fn over_copy_counts(m: &rt::Metrics) -> [(&'static str, u64); OVER_CO
         "render-reach" over_copies_render_reach over_copy_bytes_render_reach,
         "alignment" over_copies_alignment over_copy_bytes_alignment,
         "image-memory" over_copies_image_memory over_copy_bytes_image_memory,
+        "view-storage" over_copies_view_storage over_copy_bytes_view_storage,
     )
 }
 
@@ -1402,7 +1516,7 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
         target: TARGET,
         "{}",
         BuildLine {
-            commit: crate::recorder::COMMIT,
+            commit: crate::stamp::commit(),
             pin: metal2vulkan_pin(),
             shared,
             shared_flags,
@@ -1508,7 +1622,7 @@ const MANIFEST: &str = include_str!("../../../../Cargo.toml");
 
 /// The metal2vulkan commit the library is built on: the `rev` the workspace's `Cargo.toml` names
 /// for `metal2vulkan-runtime`, or `unknown` where it names none.
-fn metal2vulkan_pin() -> &'static str {
+pub(crate) fn metal2vulkan_pin() -> &'static str {
     pin_in(MANIFEST).unwrap_or("unknown")
 }
 
@@ -1522,7 +1636,7 @@ fn pin_in(manifest: &str) -> Option<&str> {
 /// The line [`open`] logs at warn once its device is made, so that a user's log at the level
 /// reims-ctl writes by default, warn, says what ran: `reims-vgpu <commit> on metal2vulkan <pin>;
 /// rt's Shared memory: type <index>, <its property flags>` ([`memory_flags`]). The commit is
-/// `crate::recorder::COMMIT` (`unknown` but in `cargo xtask dist`'s builds), the pin
+/// `crate::stamp::commit` (`unknown` but where the C API stamped it), the pin
 /// [`metal2vulkan_pin`]'s, and the type rt's `Device::memory_types().shared`, with the flags
 /// Vulkan's memory properties give it (`unlisted` where they list no such type). The log writes a
 /// warn line once per kind (`crate::core::logging`), so a later device in the same process, one
@@ -1590,6 +1704,35 @@ fn memory_flags(flags: vk::MemoryPropertyFlags) -> String {
     parts.join(" | ")
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORCE_MULTI_DRAW_INDIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_multi_draw_indirect<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_MULTI_DRAW_INDIRECT.with(|flag| flag.set(self.0));
+        }
+    }
+    let previous = FORCE_MULTI_DRAW_INDIRECT.with(|flag| flag.replace(enabled));
+    let _reset = Reset(previous);
+    run()
+}
+
+fn multi_draw_indirect_enabled() -> bool {
+    #[cfg(test)]
+    if FORCE_MULTI_DRAW_INDIRECT.with(std::cell::Cell::get) {
+        return true;
+    }
+    matches!(
+        std::env::var("REIMS_VGPU_MULTI_DRAW_INDIRECT").as_deref(),
+        Ok("1" | "true" | "on")
+    )
+}
+
 /// The options a device on `physical`, one of `instance`'s, is opened with both in the VM's
 /// process ([`open`]) and in a stage's helper (`super::stage::helper_main`), where rt takes the
 /// helper's compile only from a device that enabled what the VM's did (its `StageFill::Enables`
@@ -1603,6 +1746,7 @@ pub(crate) fn shared_options(
     physical: &rt::PhysicalDevice,
 ) -> (rt::DeviceOptions, Option<&'static std::ffi::CStr>) {
     let mut options = rt::DeviceOptions::default();
+    options.multi_draw_indirect = multi_draw_indirect_enabled();
     options.stage_memory_ceiling = crate::os::compile_helper::Limits::of_host().memory;
     let (_, raw) = instance.raw();
     // SAFETY: the instance listed the device and is alive.
@@ -1696,6 +1840,8 @@ fn facts(
         indirect_tokens: floor.indirect_commands.map(|limits| limits.tokens),
         function_pointers: device.supports_function_pointers(),
         max_threadgroup_memory_length: device.max_threadgroup_memory_length(),
+        programmable_sample_positions: device.programmable_sample_positions_supported(),
+        raster_order_groups: floor.features.interlock.fragment_shader_pixel_interlock == vk::TRUE,
     }
 }
 
@@ -1727,6 +1873,13 @@ fn integrated(device_type: vk::PhysicalDeviceType) -> bool {
 /// the send, its detail the kind's code and why.
 fn refused_raise(sel: &'static str, kind: RtRefusal, why: &dyn std::fmt::Display) -> Raise {
     Raise::platform(sel).with_detail(format!("{}: {why}", kind.code()))
+}
+
+/// [`refused_raise`] of rt's `error`, said with its class first ([`super::unbuilt::classed`]): a
+/// line whose kind is the raise (`core::logging`'s `KIND`) then has the error's class alone as
+/// its kind, as two errors of one class that differ by a value, a pixel format, are one kind.
+fn rt_refused_raise(sel: &'static str, kind: RtRefusal, error: &rt::Error) -> Raise {
+    refused_raise(sel, kind, &super::unbuilt::classed(error))
 }
 
 /// Grants `indices` of `class` as runs of consecutive indices, each one grant; an index granted
@@ -1805,23 +1958,39 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
     /// decoder answers the guest as refused, and the guest then lays the texture out by a bound
     /// of its own: never 0 bytes at 0, which places the texture at its neighbours' offset. A
     /// value rt's descriptor has no value of ([`super::descriptor::rt_texture_descriptor`]) is
-    /// counted as Metal's refusal (`rt-refused-metal`) and raised alike.
+    /// counted as Metal's refusal (`rt-refused-metal`) and raised alike. A texture buffer
+    /// (`MTLTextureTypeTextureBuffer`), which rt sizes none of as it makes one only over a buffer,
+    /// is the bytes of the buffer a heap places it over (`super::heap`,
+    /// [`super::texture::texel_row`]), at a heap buffer's alignment or rt's texture-buffer
+    /// alignment, the larger; one of no texels is Metal's refusal.
     fn heap_texture_size_and_align(
         &self,
         desc: &<RtPlatform as Platform>::TextureDescriptor,
     ) -> RaiseResult<SizeAndAlign> {
         const SEL: &str = "heapTextureSizeAndAlignWithDescriptor:";
-        let d = match super::descriptor::rt_texture_descriptor(&desc.desc()) {
+        let desc = desc.desc();
+        let d = match super::descriptor::rt_texture_descriptor(&desc) {
             Ok(d) => d,
             Err(why) => {
                 refused_as(SEL, RtRefusal::Refused, &why);
                 return Err(refused_raise(SEL, RtRefusal::Refused, &why));
             }
         };
-        match self.rt.heap_texture_size_and_align(&d) {
+        let sized = match desc.texture_type == super::texture::TYPE_TEXTURE_BUFFER {
+            true if d.width == 0 => {
+                let why = "a texture buffer of no texels";
+                refused_as(SEL, RtRefusal::Refused, &why);
+                return Err(refused_raise(SEL, RtRefusal::Refused, &why));
+            }
+            true => super::texture::texel_row(self, &desc, &d).map(|row| rt::SizeAndAlign {
+                size: row.length,
+                align: row.alignment.max(super::heap::PLACEMENT_ALIGNMENT),
+            }),
+            false => self.rt.heap_texture_size_and_align(&d),
+        };
+        match sized {
             Ok(rt::SizeAndAlign { size, align }) => Ok(SizeAndAlign { size, align }),
             Err(error) => {
-                let desc = desc.desc();
                 let options = desc.resource_options.unwrap_or(0);
                 let what = super::texture::TextureDetail {
                     desc: &desc,
@@ -1829,7 +1998,7 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
                 };
                 super::unbuilt::refusal_detail(SEL, &error, Some(&what));
                 let kind = rt_refused_texture(SEL, &error);
-                Err(refused_raise(SEL, kind, &error))
+                Err(rt_refused_raise(SEL, kind, &error))
             }
         }
     }
@@ -2123,14 +2292,40 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
     }
 
     /// Suspends its stage fills (`super::stage`): each running ends cancelled and its helper is
-    /// killed, and none starts until [`Self::reset_ends`].
+    /// killed, and none starts until [`Self::reset_ends`]. A command buffer made before it whose
+    /// completion comes after it merges nothing of the GPU's back into the guest's pages it
+    /// copied (`super::copied`'s docs, "Not after a reset").
     fn reset_begins(&self) {
+        self.loss.flights().reset_moves();
         self.stage_fills.suspend();
     }
 
-    /// Resumes its stage fills.
+    /// Resumes its stage fills; and a command buffer made before it whose completion comes after
+    /// it merges nothing back, as at the begin.
     fn reset_ends(&self) {
+        self.loss.flights().reset_moves();
         self.stage_fills.resume();
+    }
+
+    /// Waits on its command buffers committed and not settled (`super::fault`'s `Flights`): each
+    /// of the platform's commits is numbered as it is listed, before rt has it, and settles once
+    /// the last of its completed handlers has run, on rt's completion thread or on the queue of
+    /// handlers handed on (`super::command`'s docs), or once rt refused its commit. A window
+    /// swapchain's clear at its retire, which its swapchain waits for itself, is not waited for.
+    fn settle(
+        &self,
+        bounds: SettleBounds,
+        waiting: &mut dyn FnMut(usize),
+    ) -> Result<Settled, String> {
+        let flights = self.loss.flights();
+        let through = flights.last();
+        (flights.settle(through, bounds, waiting, &crate::os::OsClock::new())).map_err(|u| {
+            format!(
+                "{} ({})",
+                flights.unsettled_text(through, u.left),
+                u.bound_text(bounds)
+            )
+        })
     }
 
     /// rt's `minimumLinearTextureAlignmentForPixelFormat:` of BGRA8, the device's linear row
@@ -2915,7 +3110,11 @@ fn texture_copy_plan(
         return None;
     }
     let (block_w, block_h, block_d) = if info.flags & 0x400 != 0 {
-        (info.words[1].max(1), info.words[2].max(1), info.words[3].max(1))
+        (
+            info.words[1].max(1),
+            info.words[2].max(1),
+            info.words[3].max(1),
+        )
     } else {
         (1, 1, 1)
     };
@@ -3153,7 +3352,8 @@ mod tests {
     /// cache's writes skipped past its bound, the reaper's looks at it skipped and the creations
     /// made before its seed, the dispatches that ran an emulated-SIMD-group module, the compiled
     /// contents a state's make dropped, the resolves of multisample attachments, the copies out of
-    /// resolve images and their bytes, the whole grids and the ragged grids that ran a
+    /// resolve images and their bytes, the copies into plane stand-ins and out of them and their
+    /// bytes, the whole grids and the ragged grids that ran a
     /// partial-threadgroups variant, the dispatches that wrote a view through its image's extended
     /// storage usage, the submissions that handed Direct3D 11 planes over, the dispatches and draws
     /// that pushed a storage texture's level fields, the heap textures moved out of the undefined
@@ -3161,8 +3361,10 @@ mod tests {
     /// copies into attachments' shadows on a device without it and their bytes, the draws of
     /// stencil output by bits, the main pipelines the states' finishes made and their
     /// nanoseconds, the first-use waits for an unfinished main pipeline and their nanoseconds, the
-    /// over-copies of a kind rt kept none of, and the flushes and invalidates of Shared memory,
-    /// their bytes and the calls that failed.
+    /// over-copies of a kind rt kept none of, the flushes and invalidates of Shared memory, their
+    /// bytes and the calls that failed, and the restoring makes, their two waits' nanoseconds, the
+    /// submissions their waits began behind, and those whose restore rode uploads of shared
+    /// memory with their waits' nanoseconds.
     #[test]
     fn over_copies_fold_into_the_counts_by_their_rise() {
         let codes = [
@@ -3176,6 +3378,8 @@ mod tests {
             "rt-over-copy-bytes-pitch",
             "rt-over-copies-image-memory",
             "rt-over-copy-bytes-image-memory",
+            "rt-over-copies-view-storage",
+            "rt-over-copy-bytes-view-storage",
             HELD_FOR_ROOM_CODE,
             CACHE_WRITES_DROPPED_CODE,
             CACHE_BYTES_WRITTEN_CODE,
@@ -3199,6 +3403,10 @@ mod tests {
             RESOLVES_CODE,
             RESOLVE_COPIES_CODE,
             RESOLVE_COPY_BYTES_CODE,
+            PLANE_COPIES_IN_CODE,
+            PLANE_COPY_IN_BYTES_CODE,
+            PLANE_COPIES_OUT_CODE,
+            PLANE_COPY_OUT_BYTES_CODE,
             PARTIAL_VARIANT_WHOLE_GRIDS_CODE,
             PARTIAL_VARIANT_RAGGED_GRIDS_CODE,
             EXTENDED_VIEW_DISPATCHES_CODE,
@@ -3220,6 +3428,12 @@ mod tests {
             SHARED_INVALIDATES_CODE,
             SHARED_INVALIDATED_BYTES_CODE,
             SHARED_COHERENCE_FAILURES_CODE,
+            RESTORING_MAKES_CODE,
+            RESTORING_MAKE_DRAIN_NS_CODE,
+            RESTORING_MAKE_WAIT_NS_CODE,
+            RESTORING_MAKE_WAIT_SUBMISSIONS_CODE,
+            RESTORING_MAKES_SHARED_CODE,
+            RESTORING_MAKE_SHARED_WAIT_NS_CODE,
         ];
         let counts = || {
             let all = crate::answer::degradation_counts();
@@ -3254,6 +3468,10 @@ mod tests {
         m.resolves = 3;
         m.resolve_copies = 1;
         m.resolve_copy_bytes = 3_686_400;
+        m.plane_copies_in = 2;
+        m.plane_copy_in_bytes = 2 * 8_294_400;
+        m.plane_copies_out = 1;
+        m.plane_copy_out_bytes = 8_294_400;
         m.partial_variant_whole_grids = 6;
         m.partial_variant_ragged_grids = 2;
         m.extended_view_dispatches = 1;
@@ -3274,12 +3492,20 @@ mod tests {
         m.shared_flushed_bytes = 40_960;
         m.shared_invalidates = 4;
         m.shared_invalidated_bytes = 8_192;
+        m.restoring_makes = 2;
+        m.restoring_make_drain_nanos = 1_000_000;
+        m.restoring_make_wait_nanos = 3_000_000;
+        m.restoring_make_wait_submissions = 3;
+        m.restoring_makes_shared = 1;
+        m.restoring_make_shared_wait_nanos = 2_000_000;
         let mut folded = [0; FOLDED_METRICS];
         fold(&mut folded, folded_counts(&m));
         m.over_copies = 3;
         m.over_copy_bytes = 12288;
         m.over_copies_image_memory = 1;
         m.over_copy_bytes_image_memory = 4096;
+        m.over_copies_view_storage = 2;
+        m.over_copy_bytes_view_storage = 8192;
         m.held_for_room = 5;
         m.cache_writes_dropped = 3;
         m.cache_bytes_written = 98_304;
@@ -3303,6 +3529,10 @@ mod tests {
         m.resolves = 10;
         m.resolve_copies = 4;
         m.resolve_copy_bytes = 4 * 3_686_400;
+        m.plane_copies_in = 5;
+        m.plane_copy_in_bytes = 5 * 8_294_400;
+        m.plane_copies_out = 3;
+        m.plane_copy_out_bytes = 3 * 8_294_400;
         m.partial_variant_whole_grids = 13;
         m.partial_variant_ragged_grids = 9;
         m.extended_view_dispatches = 4;
@@ -3324,6 +3554,12 @@ mod tests {
         m.shared_invalidates = 4 + 6;
         m.shared_invalidated_bytes = 8_192 + 12_288;
         m.shared_coherence_failures = 1;
+        m.restoring_makes = 2 + 3;
+        m.restoring_make_drain_nanos = 1_000_000 + 500_000;
+        m.restoring_make_wait_nanos = 3_000_000 + 7_000_000;
+        m.restoring_make_wait_submissions = 3 + 4;
+        m.restoring_makes_shared = 1 + 1;
+        m.restoring_make_shared_wait_nanos = 2_000_000 + 5_000_000;
         fold(&mut folded, folded_counts(&m));
         assert_eq!(folded, folded_counts(&m).map(|(_, n)| n));
         let after = counts();
@@ -3331,10 +3567,11 @@ mod tests {
         assert_eq!(
             rose,
             [
-                3, 12288, 1, 4096, 1, 4096, 1, 4096, 1, 4096, 5, 3, 98_304, 9, 4, 4_250_000, 6,
-                28_500_000, 3, 1, 2, 3, 9_000, 2, 3, 1, 7, 5, 11, 2, 10, 4, 14_745_600, 13, 9, 4,
-                12, 5, 8, 6, 19, 3, 3_145_728, 24, 5, 18_750_000, 3, 1_300_000, 4, 25, 102_400, 10,
-                20_480, 1
+                3, 12288, 1, 4096, 1, 4096, 1, 4096, 1, 4096, 2, 8192, 5, 3, 98_304, 9, 4,
+                4_250_000, 6, 28_500_000, 3, 1, 2, 3, 9_000, 2, 3, 1, 7, 5, 11, 2, 10, 4,
+                14_745_600, 5, 41_472_000, 3, 24_883_200, 13, 9, 4, 12, 5, 8, 6, 19, 3, 3_145_728,
+                24, 5, 18_750_000, 3, 1_300_000, 4, 25, 102_400, 10, 20_480, 1, 5, 1_500_000,
+                10_000_000, 7, 2, 7_000_000
             ]
         );
         let named = over_copy_counts(&m).map(|(code, _)| code);
@@ -3394,15 +3631,16 @@ mod tests {
         assert_eq!(count() - before, 5_000_000);
     }
 
-    /// Twelve of rt's gauges go to the counts at their highest ([`note_gauges`]): each counted by
-    /// its rise over the highest a look saw, so that one that falls leaves its count as it was and
-    /// one that rises past it raises it, the pipeline cache's data falling as its reaper replaces
-    /// a full cache with a fresh one, the resolve images as their textures drop, the compiled
+    /// Fourteen of rt's gauges go to the counts at their highest ([`note_gauges`]): each counted
+    /// by its rise over the highest a look saw, so that one that falls leaves its count as it was
+    /// and one that rises past it raises it, the pipeline cache's data falling as its reaper
+    /// replaces a full cache with a fresh one, the resolve images as their textures drop, the
+    /// plane stand-ins as their planes drop, the compiled
     /// kernels as their states drop while the map of compiled contents stays full, their
     /// `VkPipeline`s as work retires past the 64 a module keeps, the LOD clamp variants as their
     /// sampler states drop, and the runs of level elements as their textures drop.
     #[test]
-    fn twelve_gauges_count_at_their_highest() {
+    fn fourteen_gauges_count_at_their_highest() {
         let codes = [
             PREPROCESS_USED_MOST_CODE,
             PREPROCESS_IDLE_MOST_CODE,
@@ -3411,6 +3649,8 @@ mod tests {
             PIPELINE_CACHE_MOST_CODE,
             RESOLVE_IMAGES_MOST_CODE,
             RESOLVE_IMAGE_BYTES_MOST_CODE,
+            PLANE_STAND_INS_MOST_CODE,
+            PLANE_STAND_IN_BYTES_MOST_CODE,
             KERNELS_MOST_CODE,
             KERNEL_ENTRIES_MOST_CODE,
             KERNEL_VARIANTS_MOST_CODE,
@@ -3430,6 +3670,8 @@ mod tests {
         g.pipeline_cache_bytes = 30 << 20;
         g.resolve_images = 2;
         g.resolve_image_bytes = 8 << 20;
+        g.plane_stand_ins = 2;
+        g.plane_stand_in_bytes = 16 << 20;
         g.kernels = 1_100;
         g.kernel_entries = 1_024;
         g.kernel_variants = 90;
@@ -3443,6 +3685,8 @@ mod tests {
         g.pipeline_cache_bytes = 1 << 20;
         g.resolve_images = 1;
         g.resolve_image_bytes = 4 << 20;
+        g.plane_stand_ins = 1;
+        g.plane_stand_in_bytes = 8 << 20;
         g.kernels = 1_030;
         g.kernel_variants = 64;
         g.lod_clamp_variants = 3;
@@ -3451,6 +3695,7 @@ mod tests {
         g.pipeline_cache_bytes = 31 << 20;
         raise_to(&mut highest, highest_gauges(&g));
         g.resolve_images = 3;
+        g.plane_stand_in_bytes = 24 << 20;
         g.kernels = 1_150;
         g.lod_clamp_variants = 40;
         g.level_elements = 9;
@@ -3465,6 +3710,8 @@ mod tests {
                 31 << 20,
                 3,
                 8 << 20,
+                2,
+                24 << 20,
                 1_150,
                 1_024,
                 90,
@@ -3475,6 +3722,29 @@ mod tests {
         let after = counts();
         let rose: Vec<u64> = (after.iter().zip(before)).map(|(a, b)| a - b).collect();
         assert_eq!(rose, highest);
+    }
+
+    /// The raise of rt's refusal names its error's class before its values ([`rt_refused_raise`]):
+    /// the logger's class of the raise's text, the kind of a line that names the raise, is one
+    /// for two errors of one class that differ by a pixel format, and holds the class
+    #[test]
+    fn the_raise_of_rt_s_refusal_is_one_kind_a_class() {
+        use crate::core::logging;
+
+        let sel = "heapTextureSizeAndAlignWithDescriptor:";
+        let heap = |pixel_format| rt::Error::Unsupported(rt::Gap::HeapTexture { pixel_format });
+        let said = |format| {
+            let raise = rt_refused_raise(sel, RtRefusal::Gap, &heap(format));
+            raise.to_string()
+        };
+        let a = said(rt::PixelFormat::BGRA8Unorm);
+        let b = said(rt::PixelFormat::Depth32Float);
+        assert_eq!(logging::class(&a), logging::class(&b), "{a} / {b}");
+        assert_eq!(
+            logging::class(&a),
+            "platform.raised: rt-refused-gap: HeapTexture"
+        );
+        assert!(a.contains("a heap texture of BGRA8Unorm"), "{a}");
     }
 
     /// Each over-copy's kind is logged once a process ([`first_seen`]): a kind a fold read before,
@@ -3606,9 +3876,10 @@ mod tests {
     /// The rt platform's device on the GPU the test holds: made once and answered at every ask,
     /// its registry ID opening it again; its answers bounded by its GPU, its texture-buffer
     /// alignments and `maxThreadgroupMemoryLength` rt's; its queues, events and fences made; the
-    /// guest's texture indices granted, twice without a refusal; a heap texture's size rt's, and a
-    /// shape rt or Metal refuses a counted raise, never 0 bytes at 0; every creator of an unbuilt
-    /// piece nil and counted.
+    /// guest's texture indices granted, twice without a refusal (the codes a reservation can
+    /// count unchanged, whatever another thread counts meanwhile, as the gauges' look does); a heap
+    /// texture's size rt's, and a shape rt or Metal refuses a counted raise, never 0 bytes at 0;
+    /// every creator of an unbuilt piece nil and counted.
     #[test]
     fn the_device_and_its_answers_on_vulkan() {
         use crate::core::platform::device::GpuDevice as _;
@@ -3683,10 +3954,21 @@ mod tests {
         assert!(matches!(device.new_event(OnFault::Return), Ok(Some(_))));
         assert!(matches!(device.new_fence(), Ok(Some(_))));
         let guests: Vec<u64> = (1..=16320).collect();
-        let before = crate::answer::degradation_counts();
+        // What a reservation can count: rt's refusals, by kind, and its unbuilt pieces'. Another
+        // thread counts its own meanwhile (the gauges' look, `rt_platform::gauge_log`), as here.
+        let reservable: Vec<&str> = (RtRefusal::ALL.iter().map(|kind| kind.code()))
+            .chain([Unbuilt::Icb.code(), Unbuilt::ResourceType.code()])
+            .collect();
+        let reserve_counts = || {
+            let all = crate::answer::degradation_counts();
+            let count = |code: &&str| (all.iter()).find(|(c, _)| c == code).map_or(0, |(_, n)| *n);
+            reservable.iter().map(count).collect::<Vec<u64>>()
+        };
+        let before = reserve_counts();
+        crate::answer::count_kind("a-count-of-another-thread");
         assert_eq!(device.reserve_resource_indices(0, &guests), Ok(()));
         assert_eq!(device.reserve_resource_indices(0, &guests[..64]), Ok(()));
-        assert_eq!(crate::answer::degradation_counts(), before);
+        assert_eq!(reserve_counts(), before);
         let sparse = HeapDesc {
             size: 0x4000,
             heap_type: 2,

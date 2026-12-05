@@ -27,23 +27,22 @@
 //! close) lets its input go and asks the person, in the OS's own dialog over the window
 //! ([`os::ask`]), whether to turn the VM off (`crate::close`); Turn Off tells the host, which ends
 //! the VM ([`answered`]), and the window stays open: it closes when the display is released
-//! ([`close()`]). Losing the keyboard releases the input. The window shown, exposed, hidden,
+//! ([`close()`]). Losing the keyboard lifts every key and button held. The window shown, exposed, hidden,
 //! minimized, restored or covered tells the render thread whether to draw ([`shows`]): nothing is
 //! presented into a window the person cannot see. On Wayland a covered window is one the
 //! compositor suspends, whose FIFO present would wait for a frame callback that never comes, on
 //! the queue the guest's frames use too.
 //!
-//! **Capture.** While the input is captured, SDL holds the pointer over the image, SDL's mouse
-//! rect ([`mouse_rect`]), set again whenever the layout changes, and frees it when capture ends.
-//! SDL keeps the rect on Wayland with the compositor's pointer constraints, on X11 with XFixes
-//! pointer barriers, and on macOS with the window's `mouseConfinementRect`, each only while the
-//! window has the keyboard (read from SDL 3.4.18's code). Where SDL has no mouse rect (an X11
-//! build without XFixes), its mouse grab holds the pointer in the whole window. The window's OS
-//! decides whether it may be resized while captured ([`os::hold_size`]), asked at each change of
-//! capture and as the window leaves full screen.
+//! **The keyboard's grab.** The window asks its OS for the keyboard grab as it opens, so the
+//! compositor's own shortcuts reach the guest while the window has the keyboard
+//! ([`os::grab_keyboard`]); the release chord lets it go until the window next gains the keyboard
+//! (`crate::grab`), and the window asks for it again then ([`Shell::held_changed`]). The title
+//! names the release chord while the grab holds the window's keyboard or a game's lock holds the
+//! pointer. Nothing holds the host's pointer but a game's lock and a drag gone on onto another
+//! display, so the window stays resizable and one click on another window leaves.
 //!
-//! **The end.** At the display's end the window lets its input go, and the keyboard's grab, the
-//! pointer's hold and the size's hold with it ([`ended`]), and hides; SDL's window is
+//! **The end.** At the display's end the window lets its input go, and the keyboard's grab with it
+//! ([`ended`]), and hides; SDL's window is
 //! destroyed once the OS lets it go ([`os::close`]): on Linux once its render thread has let its
 //! swapchain and Vulkan surface go too ([`released`]), whichever of the two comes last.
 
@@ -56,7 +55,7 @@ use super::cursor::CursorCache;
 use super::os::{self, Input};
 use super::{c_string, sdl_error};
 use crate::close::{self, Answer, Step};
-use crate::geometry::{self, Layout, Rect};
+use crate::geometry::{self, Layout};
 use crate::handle::Window;
 
 /// The guest's mode a window is sized for before the guest sets one or the display offers one.
@@ -85,6 +84,8 @@ pub(crate) struct Shell {
     pub(crate) input: Input,
     /// Files and coordinates supplied by SDL for the current drop.
     drop_batch: crate::drop::DropBatch,
+    /// Whether it last asked its OS for the keyboard grab ([`Shell::held_changed`]).
+    grab_asked: bool,
     /// What its OS keeps of it.
     pub(crate) os: os::State,
     /// The guest's cursor, built for SDL.
@@ -128,6 +129,18 @@ pub(crate) fn with_shell<R>(id: u64, f: impl FnOnce(&mut Shell) -> R) -> Option<
 /// What `f` answers of each open window, in the order they opened.
 pub(crate) fn each_open<R>(mut f: impl FnMut(&Shell) -> Option<R>) -> Vec<R> {
     OPEN.with(|open| open.borrow().iter().filter_map(&mut f).collect())
+}
+
+/// Runs `f` on each open window's shell, unless the shells are in use on this thread: a hook
+/// SDL calls inside a window message may run while a shell's work pumps SDL's messages
+/// (`native/windows.rs`).
+#[cfg(target_os = "windows")]
+pub(crate) fn try_each_open_mut(mut f: impl FnMut(&mut Shell)) {
+    OPEN.with(|open| {
+        if let Ok(mut open) = open.try_borrow_mut() {
+            open.iter_mut().for_each(&mut f);
+        }
+    });
 }
 
 /// The id of the window SDL calls `sdl_id`.
@@ -180,6 +193,7 @@ pub(crate) fn open(window: &Arc<Window>) {
             density: 1.0,
             input: opened.input,
             drop_batch: crate::drop::DropBatch::default(),
+            grab_asked: false,
             os: opened.state,
             cursor: CursorCache::default(),
             over_image: false,
@@ -190,7 +204,7 @@ pub(crate) fn open(window: &Arc<Window>) {
     });
     with_shell(window.id(), |shell| {
         shell.relayout();
-        shell.refresh_title();
+        shell.held_changed();
     });
     log::info!(
         target: "reims_vgpu_window",
@@ -272,6 +286,18 @@ pub(crate) fn cursor_changed(id: u64) {
         os::cursor_changed(shell);
         shell.window.take_cursor_refresh();
         shell.refresh_cursor();
+    });
+}
+
+/// A drag gone past another window's image's edge ended with the guest's cursor over window
+/// `id`'s display, at its pixel `at` of `mode`: the window puts the host's pointer over that pixel
+/// of its image ([`os::put_pointer`], [`crate::Window::pointer_dropped_from_beyond`]).
+pub(crate) fn pointer_dropped(id: u64, at: (u16, u16), mode: (u16, u16)) {
+    with_shell(id, |shell| {
+        if !shell.closed {
+            let point = crate::beyond::point_of(at, shell.layout.image, mode);
+            os::put_pointer(shell, point);
+        }
     });
 }
 
@@ -362,7 +388,7 @@ pub(crate) fn event(event: &SDL_Event) {
 impl Shell {
     /// Handles `event`, of type `kind`, for this window.
     fn event(&mut self, kind: u32, event: &SDL_Event) {
-        let capture_changed = match kind {
+        let held_changed = match kind {
             k if k == SDL_EVENT_WINDOW_RESIZED.0 => {
                 // SAFETY: a window event.
                 let size = unsafe { (event.window.data1, event.window.data2) };
@@ -374,7 +400,20 @@ impl Shell {
                         self.window.title()
                     );
                 }
-                self.relayout();
+                // On Windows a size of the person's becomes the next the guest is offered whole
+                // first, and the window is laid out at that size, as SDL tells it.
+                #[cfg(windows)]
+                let refitted = os::resized(self, size);
+                #[cfg(not(windows))]
+                let refitted = false;
+                if !refitted {
+                    self.relayout();
+                }
+                false
+            }
+            #[cfg(windows)]
+            k if k == SDL_EVENT_WINDOW_MOVED.0 => {
+                os::moved(self);
                 false
             }
             k if k == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED.0
@@ -389,10 +428,6 @@ impl Shell {
                 self.follows_guest = false;
                 false
             }
-            k if k == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN.0 => {
-                os::hold_size(self);
-                false
-            }
             k if shows(k).is_some() => {
                 self.shown = settled(self.shown, k);
                 false
@@ -401,17 +436,21 @@ impl Shell {
                 self.close_requested();
                 false
             }
-            k if k == SDL_EVENT_WINDOW_FOCUS_GAINED.0 => {
-                // SAFETY: a window event.
-                self.input.focus_gained(unsafe { event.window.timestamp });
-                false
-            }
+            k if k == SDL_EVENT_WINDOW_FOCUS_GAINED.0 => self.input.focus_gained(),
             k if k == SDL_EVENT_WINDOW_FOCUS_LOST.0 => self.input.focus_lost(),
             k if k == SDL_EVENT_WINDOW_MOUSE_ENTER.0 || k == SDL_EVENT_WINDOW_MOUSE_LEAVE.0 => {
                 // SDL's cursor is the process's: another window may have hidden it.
                 self.over_image = false;
                 self.refresh_cursor();
-                false
+                #[cfg(not(target_os = "macos"))]
+                let held_changed = if k == SDL_EVENT_WINDOW_MOUSE_LEAVE.0 {
+                    self.input.mouse_left()
+                } else {
+                    self.input.mouse_entered()
+                };
+                #[cfg(target_os = "macos")]
+                let held_changed = false;
+                held_changed
             }
             k if k == SDL_EVENT_DROP_BEGIN.0 => {
                 self.drop_batch.begin();
@@ -464,8 +503,8 @@ impl Shell {
             _ => os::input_event(self, kind, event),
         };
         self.flush();
-        if capture_changed {
-            self.capture_changed();
+        if held_changed {
+            self.held_changed();
         }
     }
 
@@ -489,45 +528,23 @@ impl Shell {
         os::apply_hold(self);
     }
 
-    /// The input was captured or released: the holds follow ([`Shell::holds_follow_capture`]),
-    /// and the title and the cursor too.
-    pub(crate) fn capture_changed(&mut self) {
-        self.holds_follow_capture();
-        self.refresh_title();
-        self.refresh_cursor();
-    }
-
-    /// The holds follow the capture: the OS grabs the keyboard or lets it go, SDL holds the
-    /// pointer over the image or frees it, and the OS holds the window's size or lets it go.
-    fn holds_follow_capture(&mut self) {
-        os::grab_keyboard(self, self.input.is_captured());
-        self.confine_pointer();
-        os::hold_size(self);
-    }
-
-    /// Holds the pointer over the image while captured, and frees it when not (the module doc):
-    /// SDL's mouse rect, else its mouse grab of the whole window where SDL refuses the rect.
-    fn confine_pointer(&self) {
-        let rect = self
-            .input
-            .pointer_confinement(self.layout.image)
-            .map(mouse_rect);
-        let rect_ptr = rect.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
-        // SAFETY: the window is SDL's, on this thread; SDL copies the rect.
-        let ruled = unsafe { SDL_SetWindowMouseRect(self.sdl, rect_ptr) };
-        let grab = rect.is_some() && !ruled;
-        if grab {
-            refused(
-                "no mouse rect, so the pointer is held in the whole window",
-                self.window.title(),
-            );
+    /// The keyboard's grab or the window's focus changed: the OS asks for the grab or lets it go
+    /// where the input's ask changed ([`os::grab_keyboard`]: as the window opens, at the release
+    /// chord, and as the window next gains the keyboard), the keys the OS's side acts on itself
+    /// follow ([`os::keys_follow`]), and the title follows.
+    pub(crate) fn held_changed(&mut self) {
+        let wanted = self.input.holds_keyboard();
+        if wanted != self.grab_asked {
+            self.grab_asked = wanted;
+            os::grab_keyboard(self, wanted);
         }
-        // SAFETY: as above.
-        unsafe { SDL_SetWindowMouseGrab(self.sdl, grab) };
+        os::keys_follow(self);
+        self.refresh_title();
     }
 
-    /// Sets the title: the window's, then what capture adds.
-    fn refresh_title(&self) {
+    /// Sets the title: the window's, then the release chord while something holds
+    /// ([`Input::title_suffix`]).
+    pub(crate) fn refresh_title(&self) {
         let title = c_string(&format!(
             "{}{}",
             self.window.title(),
@@ -556,9 +573,6 @@ impl Shell {
             self.layout = layout;
             self.density = density;
             self.refresh_cursor();
-            if self.input.is_captured() {
-                self.confine_pointer();
-            }
         }
         self.window.surface().set_layout(layout);
         os::laid_out(self);
@@ -636,21 +650,6 @@ fn cursor_step(has_pointer: bool, over_image: bool, hidden: bool) -> CursorStep 
     }
 }
 
-/// `image`, a rectangle in the window's points, as SDL's mouse rect: in whole points, rounded out,
-/// so that the image's last row and column stay in reach of the pointer held inside it, which
-/// holds at the image's edge over the sliver of the bars it may reach.
-fn mouse_rect(image: Rect) -> SDL_Rect {
-    let (left, top) = (image.x.floor(), image.y.floor());
-    let right = (image.x + image.width).ceil();
-    let bottom = (image.y + image.height).ceil();
-    SDL_Rect {
-        x: left as i32,
-        y: top as i32,
-        w: (right - left) as i32,
-        h: (bottom - top) as i32,
-    }
-}
-
 /// Logs that SDL refused `what` for the window titled `title`.
 pub(crate) fn refused(what: &str, title: &str) {
     log::warn!(
@@ -685,19 +684,14 @@ fn shows(kind: u32) -> Option<bool> {
 /// The steps of a close the person asks for ([`close_asked`]) and of the display's end
 /// ([`ended`]).
 trait Closing {
-    /// Whether the keyboard is captured.
-    fn is_captured(&self) -> bool;
-    /// The person closed the window: the input lets go, every key and button held goes up, and
-    /// capture ends.
+    /// The person closed the window: the input lets go, every key and button held going up.
     fn let_go(&mut self);
     /// The display ended: the input lets go as for [`Closing::let_go`].
     fn let_go_at_the_end(&mut self);
     /// What the input queued goes to the host.
     fn flush(&mut self);
-    /// The grab, the pointer's hold, the size's hold, the title and the cursor follow capture.
-    fn capture_changed(&mut self);
-    /// The grab, the pointer's hold and the size's hold follow capture.
-    fn holds_follow_capture(&mut self);
+    /// The keyboard's grab goes, where the window asked for it.
+    fn ungrab(&mut self);
     /// Whether the host would hear of a close: the window lives, and the host gave a close
     /// callback.
     fn host_hears(&self) -> bool;
@@ -708,10 +702,6 @@ trait Closing {
 }
 
 impl Closing for Shell {
-    fn is_captured(&self) -> bool {
-        self.input.is_captured()
-    }
-
     fn let_go(&mut self) {
         self.input.close_requested();
     }
@@ -724,12 +714,11 @@ impl Closing for Shell {
         Shell::flush(self);
     }
 
-    fn capture_changed(&mut self) {
-        Shell::capture_changed(self);
-    }
-
-    fn holds_follow_capture(&mut self) {
-        Shell::holds_follow_capture(self);
+    fn ungrab(&mut self) {
+        if self.grab_asked {
+            self.grab_asked = false;
+            os::grab_keyboard(self, false);
+        }
     }
 
     fn host_hears(&self) -> bool {
@@ -763,16 +752,12 @@ fn close_asked(c: &mut impl Closing, request: impl FnOnce(bool) -> Step) {
     }
 }
 
-/// A close's letting go, in order: the input lets go, what it queued (the key-ups and the
-/// pointer's buttons up) goes to the host, and the grab, the title and the cursor follow where
-/// capture ended.
+/// A close's letting go, in order: the input lets go, and what it queued (the key-ups and the
+/// pointer's buttons up) goes to the host. The keyboard's grab stays, so after a cancel the input
+/// goes on as before.
 fn let_go_for_close(c: &mut impl Closing) {
-    let captured = c.is_captured();
     c.let_go();
     c.flush();
-    if c.is_captured() != captured {
-        c.capture_changed();
-    }
 }
 
 /// The person answered the question a close asked ([`close_asked`]) for windows `ids`: Turn Off
@@ -821,16 +806,26 @@ pub(crate) fn quit_asked(ids: &[u64]) {
 }
 
 /// The display's end, in order, as AppKit's window closes (`DisplayView::window_closing`): the
-/// input lets go, what it queued goes to the host, and where that ended capture, the keyboard's
-/// grab, the pointer's hold and the size's hold go with it, so none stays on the window as it
-/// hides. The title and the cursor are left: the window no longer shows, and SDL's cursor is the
-/// process's, which another window sets as the pointer enters it.
+/// input lets go, what it queued goes to the host, and the keyboard's grab goes, so none stays on
+/// the window as it hides. The title and the cursor are left: the window no longer shows, and
+/// SDL's cursor is the process's, which another window sets as the pointer enters it.
 fn ended(c: &mut impl Closing) {
-    let captured = c.is_captured();
     c.let_go_at_the_end();
     c.flush();
-    if c.is_captured() != captured {
-        c.holds_follow_capture();
+    c.ungrab();
+}
+
+/// The compositor took the keyboard from the window that has it with no focus change SDL reports
+/// (on X11 another client's grab, `super::os`'s module doc): its input lifts every key and button
+/// held, and what that queued goes to the host.
+#[cfg(target_os = "linux")]
+pub(crate) fn keyboard_taken() {
+    let ids = each_open(|s| (!s.closed).then(|| s.window.id()));
+    for id in ids {
+        with_shell(id, |shell| {
+            shell.input.keyboard_taken();
+            shell.flush();
+        });
     }
 }
 
@@ -857,30 +852,8 @@ mod tests {
         assert_eq!(cursor_step(true, false, true), CursorStep::Arrow);
     }
 
-    /// The pointer is held over the image in whole points, rounded out; an image on whole points
-    /// is the rect itself
-    #[test]
-    fn the_pointer_is_held_over_the_image_in_whole_points() {
-        let held = |x, y, width, height| {
-            let r = mouse_rect(Rect {
-                x,
-                y,
-                width,
-                height,
-            });
-            (r.x, r.y, r.w, r.h)
-        };
-        assert_eq!(held(80.5, 0.0, 959.0, 600.25), (80, 0, 960, 601));
-        assert_eq!(held(0.0, 0.0, 1920.0, 1200.0), (0, 0, 1920, 1200));
-        assert_eq!(held(10.4, 20.6, 0.2, 0.2), (10, 20, 1, 1));
-    }
-
-    /// A close's steps, recorded, over a capture that letting go ends or not.
+    /// A close's steps, recorded.
     struct Recorded {
-        /// Whether the keyboard is captured.
-        captured: bool,
-        /// Whether letting go ends capture.
-        releases: bool,
         /// Whether the host would hear of a close.
         hears: bool,
         /// The steps, in order.
@@ -888,12 +861,9 @@ mod tests {
     }
 
     impl Recorded {
-        /// A window captured or not (`captured`), whose letting go ends capture, and whose host
-        /// hears of a close.
-        fn new(captured: bool) -> Recorded {
+        /// A window whose host hears of a close.
+        fn new() -> Recorded {
             Recorded {
-                captured,
-                releases: true,
                 hears: true,
                 steps: Vec::new(),
             }
@@ -901,34 +871,20 @@ mod tests {
     }
 
     impl Closing for Recorded {
-        fn is_captured(&self) -> bool {
-            self.captured
-        }
-
         fn let_go(&mut self) {
             self.steps.push("let go");
-            if self.releases {
-                self.captured = false;
-            }
         }
 
         fn let_go_at_the_end(&mut self) {
             self.steps.push("let go at the end");
-            if self.releases {
-                self.captured = false;
-            }
         }
 
         fn flush(&mut self) {
             self.steps.push("flush");
         }
 
-        fn capture_changed(&mut self) {
-            self.steps.push("capture changed");
-        }
-
-        fn holds_follow_capture(&mut self) {
-            self.steps.push("holds follow");
+        fn ungrab(&mut self) {
+            self.steps.push("ungrab");
         }
 
         fn host_hears(&self) -> bool {
@@ -944,23 +900,14 @@ mod tests {
         }
     }
 
-    /// The person's close lets the input go and sends what it queued, then has the grab, title
-    /// and cursor follow the capture it ended, and asks last, telling the host nothing yet; with
-    /// no capture to end, nothing follows it
+    /// The person's close lets the input go and sends what it queued, and asks last, telling the
+    /// host nothing yet; the keyboard's grab stays
     #[test]
-    fn a_close_sends_the_key_ups_and_ends_capture_before_it_asks() {
+    fn a_close_sends_the_key_ups_before_it_asks_and_keeps_the_grab() {
         let mut asks = close::Asks::default();
-        let mut captured = Recorded::new(true);
-        close_asked(&mut captured, |hears| asks.request(hears));
-        assert_eq!(
-            captured.steps,
-            ["let go", "flush", "capture changed", "ask"]
-        );
-        assert!(!captured.captured);
-        let mut asks = close::Asks::default();
-        let mut free = Recorded::new(false);
-        close_asked(&mut free, |hears| asks.request(hears));
-        assert_eq!(free.steps, ["let go", "flush", "ask"]);
+        let mut window = Recorded::new();
+        close_asked(&mut window, |hears| asks.request(hears));
+        assert_eq!(window.steps, ["let go", "flush", "ask"]);
     }
 
     /// A close whose host would not hear of it lets the input go and asks nothing; once the
@@ -969,39 +916,31 @@ mod tests {
     #[test]
     fn a_close_asks_where_the_host_hears_and_tells_it_once_turned_off() {
         let mut asks = close::Asks::default();
-        let mut unheard = Recorded::new(false);
+        let mut unheard = Recorded::new();
         unheard.hears = false;
         close_asked(&mut unheard, |hears| asks.request(hears));
         assert_eq!(unheard.steps, ["let go", "flush"]);
 
-        let mut first = Recorded::new(false);
+        let mut first = Recorded::new();
         close_asked(&mut first, |hears| asks.request(hears));
         assert_eq!(first.steps, ["let go", "flush", "ask"]);
         assert!(!asks.answered(Answer::Cancel));
-        let mut again = Recorded::new(false);
+        let mut again = Recorded::new();
         close_asked(&mut again, |hears| asks.request(hears));
         assert_eq!(again.steps, ["let go", "flush", "ask"]);
         assert!(asks.answered(Answer::TurnOff));
-        let mut later = Recorded::new(false);
+        let mut later = Recorded::new();
         close_asked(&mut later, |hears| asks.request(hears));
         assert_eq!(later.steps, ["let go", "flush", "tell host"]);
     }
 
     /// The display's end lets the input go and sends what it queued, then lets go of the
-    /// keyboard's grab, the pointer's hold and the size's hold where capture ended; with no
-    /// capture to end, nothing follows it
+    /// keyboard's grab
     #[test]
-    fn the_end_lets_go_of_the_grab_and_the_holds() {
-        let mut captured = Recorded::new(true);
-        ended(&mut captured);
-        assert_eq!(
-            captured.steps,
-            ["let go at the end", "flush", "holds follow"]
-        );
-        assert!(!captured.captured);
-        let mut free = Recorded::new(false);
-        ended(&mut free);
-        assert_eq!(free.steps, ["let go at the end", "flush"]);
+    fn the_end_lets_go_of_the_grab() {
+        let mut window = Recorded::new();
+        ended(&mut window);
+        assert_eq!(window.steps, ["let go at the end", "flush", "ungrab"]);
     }
 
     /// A window hidden, minimized or covered (a Wayland compositor's suspended one) stops

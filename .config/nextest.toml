@@ -57,6 +57,14 @@ threads-required = "num-test-threads"
 [test-groups]
 vulkan-devices = { max-threads = 3 }
 
+# The NVIDIA legs end a test that runs past five minutes, so a stuck test fails the leg by name
+# instead of holding it to the job's limit. On an RTX 3090 (driver 620.70.06, 2026-12-02), seven
+# GPU tests in flight stalled together after 2,033 had passed, and the leg was killed at its
+# 10-minute limit with six processes that would not die (m3-max-80466). A test that stays inside the
+# driver may still not die: the timeout bounds the leg, not the driver.
+[profile.nvidia]
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # The measurements that run alone (above, the same list) stay out of the group, so that what they
 # wait for is every test in flight rather than the group's three.
 [[profile.nvidia.overrides]]
@@ -76,11 +84,30 @@ filter = '''
 '''
 test-group = "@global"
 
+# The tests that make an rt device: the Vulkan crate's but core's, reims-vgpu's named on_vulkan or
+# on_rt_, and the C API's. Each of them failed, and no other test did, in a run on Linux with no
+# Vulkan driver (homelab-um870, 2026-12-03, potluck job m3-max-85816).
 [[profile.nvidia.overrides]]
 platform = 'cfg(target_os = "linux")'
 filter = '''
     (package(reims-vgpu-vulkan) & !(binary_id(reims-vgpu-vulkan) & test(/^core::/)))
-  | (package(reims-vgpu) & test(/on_vulkan/))
+  | (package(reims-vgpu) & (test(/on_vulkan/) | test(/(^|::)on_rt_/)))
   | package(reims-vgpu-c)
 '''
 test-group = "vulkan-devices"
+
+# GitHub CI's profile (.github/workflows/ci.yml, docs/development.md "CI"), whose runners have no
+# GPU: every test but those that make an rt device. They are the tests the nvidia profile's
+# `vulkan-devices` group holds (above), and reims-vgpu's tests named `on_rt_`, which make one too.
+# Measured on Linux with no Vulkan driver (homelab-um870, 2026-12-03, at 5cb932953e): 218 of the
+# 3,439 tests that are not ignored failed, each of them one of these. CI runs these with the
+# profile's filter turned over (`--profile ci --ignore-default-filter -E 'not default()'`) on
+# Mesa's lavapipe, in a job of its own.
+[profile.ci]
+default-filter = '''
+    not (
+        (package(reims-vgpu-vulkan) & !(binary_id(reims-vgpu-vulkan) & test(/^core::/)))
+      | (package(reims-vgpu) & (test(/on_vulkan/) | test(/(^|::)on_rt_/)))
+      | package(reims-vgpu-c)
+    )
+'''

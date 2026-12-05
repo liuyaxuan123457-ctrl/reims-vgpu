@@ -18,6 +18,18 @@
 //! directory is made; the restore checks the space it writes before it writes anything. An IPSW
 //! makes an arm64 VM on any host that runs one, so on Linux on x86-64, whose default is an x86-64
 //! VM, `--ipsw` picks it.
+//!
+//! A VM's directory on a FAT file system, which holds no file of 4 GiB or more, is refused for a
+//! disk that can grow past that, before any download or write, and so is a download that FAT
+//! can't hold into an installers directory on one ([`check_fits`]), and a qcow2 disk on one
+//! that grows past it, used in place, at a create and at each start ([`check_image_fits`]).
+//! exFAT holds any.
+//!
+//! A disk QEMU reads as neither qcow2 nor raw, a VDI, VMDK or VHD among them, is converted to
+//! qcow2 in the VM's directory at a create, copied or given to use in place alike, the original
+//! only read ([`foreign_disk`], [`convert_disk`]); one whose conversion would not keep the same
+//! disk (encrypted, over a backing file, or holding snapshots) is refused. A start refuses such a
+//! disk, with how to convert it ([`check_disk_format`]).
 
 use crate::copy;
 use crate::host::{Host, Profile};
@@ -80,6 +92,7 @@ pub struct Spec {
     pub ssh_port: Option<u16>,
     pub mac: Option<String>,
     // q35
+    pub disk_cache: Option<DiskCache>,
     /// macOS to download from Apple, for the installer.
     pub macos: Option<Download>,
     pub opencore: Option<PathBuf>,
@@ -107,6 +120,7 @@ impl Spec {
             network: true,
             ssh_port: None,
             mac: None,
+            disk_cache: None,
             macos: None,
             opencore: None,
             installer: None,
@@ -174,6 +188,9 @@ pub fn create_with(
     restorer: &dyn Restorer,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Vm> {
+    // A reims-ctl updated since it started would make the VM with its own build's kexts, after
+    // a download that can take long: refused before it.
+    crate::update::refuse_replaced()?;
     check_name(&spec.name)?;
     if let Some(dir) = &spec.dir {
         check_dir(dir)?;
@@ -206,15 +223,36 @@ pub fn create_with(
     }
     let dir = spec.dir.clone().unwrap_or_else(|| default_dir(&spec.name));
     // Checked here, before a download, and again as the directory is taken, after it (claim).
-    if dir.exists() && std::fs::read_dir(&dir)?.next().is_some() {
-        return Err(not_empty(&dir));
-    }
+    check_free(&dir)?;
     // What was given is checked before the slow steps: a download, a disk's copy.
-    if let Some(DiskSource::Existing { path, .. }) = &spec.disk
-        && !path.is_file()
-    {
-        bail!("the disk {} does not exist", path.display());
+    let mut foreign = None;
+    let is_raw_dev = matches!(
+        &spec.disk,
+        Some(DiskSource::Existing { path, .. }) if crate::vm::is_windows_raw_device(path)
+    );
+    if let Some(DiskSource::Existing { path, mode }) = &spec.disk {
+        if crate::vm::is_windows_raw_device(path) {
+            if *mode != ImportMode::InPlace {
+                bail!(
+                    "raw Windows disk/partition {} can only be used in-place (--disk-mode in-place)",
+                    path.display()
+                );
+            }
+        } else {
+            if !path.is_file() {
+                bail!("the disk {} does not exist", path.display());
+            }
+            foreign = foreign_disk(path, profile)?;
+        }
     }
+    if !is_raw_dev {
+        check_disk_fits(&spec, &dir, foreign.as_ref())?;
+    }
+    if let (Some(f), Some(DiskSource::Existing { path, .. })) = (&foreign, &spec.disk) {
+        check_room(f, path, &dir)?;
+    }
+    // Asked before the copy: where the list of VMs can't tell, the create stops here.
+    let copy_of = copy_of_a_vm(&spec)?;
     let mut spec = spec;
     // The macOS version, where an installer was downloaded for it.
     let mut macos = None;
@@ -245,43 +283,90 @@ pub fn create_with(
         );
     }
     if let Some(d) = spec.macos.take() {
+        if d.offline {
+            check_fits(
+                &paths::installers_dir(),
+                OFFLINE_INSTALLER,
+                "an offline installer is 13 to 20 GB",
+                DOWNLOAD_ELSEWHERE,
+            )?;
+        }
+        // A macOS whose x86-64 guests the host's CPU cannot run is refused before its download
+        // where the asked version names it, and after it where only the download does (a build).
+        let asked = asked_major(&d.version, &reims_util::versions);
+        if let Some(why) = asked.and_then(crate::host::without_avx2) {
+            bail!("{why}");
+        }
         let i = reims_util::installer(&d, progress)?;
+        if let Some(why) = crate::host::without_avx2(reims_util::major(&i.version)) {
+            bail!("{why}");
+        }
         spec.installer = Some(i.image);
         macos = Some(i.version);
     }
-    let made = claim(&dir)?;
-    let result = make_q35(&spec, graphics, &dir, macos.as_deref(), progress);
-    finish(&spec.name, &dir, made, result, progress)
+    let taken = claim(&dir, progress)?;
+    // A conversion stops at Ctrl-C (cli.rs) and as the interface quits, which waits while what
+    // the create made is removed.
+    let _busy = foreign.is_some().then(restore::Busy::new);
+    let made = Made {
+        macos: macos.as_deref(),
+        copy_of: copy_of.as_deref(),
+        foreign: foreign.as_ref(),
+        cancel,
+    };
+    let result = make_q35(&spec, graphics, &dir, &made, progress).map_err(|e| {
+        // Stopped, it is no failure to report.
+        if foreign.is_some() && cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::anyhow!(
+                "the disk's conversion was stopped, and {} was not made",
+                spec.name
+            )
+        } else {
+            e
+        }
+    });
+    finish(&spec.name, &dir, taken, result, progress)
 }
 
 /// Saves and registers the VM made in `dir`, or, where making it failed, removes what was made:
-/// `dir` itself where the create made it, else everything in it.
+/// `dir` itself where the create made it, else everything in it. The marker goes last, while
+/// the claim still holds it, so no other create takes the directory for a leftover meanwhile.
 fn finish(
     name: &str,
     dir: &Path,
-    made: bool,
+    taken: Claim,
     result: Result<Vm>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Vm> {
     let vm = match result {
         Ok(vm) => vm,
         Err(e) => {
+            let _ = empty(dir, Some(CREATING.as_ref()));
+            let _ = std::fs::remove_file(dir.join(CREATING));
+            let made = taken.made;
+            drop(taken);
             if made {
-                let _ = std::fs::remove_dir_all(dir);
-            } else if let Ok(rd) = std::fs::read_dir(dir) {
-                for e in rd.flatten() {
-                    let _ = if e.path().is_dir() {
-                        std::fs::remove_dir_all(e.path())
-                    } else {
-                        std::fs::remove_file(e.path())
-                    };
-                }
+                let _ = std::fs::remove_dir(dir);
             }
             return Err(e);
         }
     };
+    // Where the save fails, the claim ends with its marker left: the next create takes what
+    // this one made for a leftover.
     vm.save()?;
-    let _ = std::fs::remove_file(dir.join(CREATING));
+    // A marker left beside the saved VM takes nothing from it: a directory that holds a VM is
+    // never taken for a leftover (leftover), so the create goes on to register it.
+    let marker = dir.join(CREATING);
+    if let Err(e) = std::fs::remove_file(&marker)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        progress(&format!(
+            "{} was left in the VM's directory ({e}): the VM is made, and the file can be \
+             removed",
+            paths::tilde(&marker)
+        ));
+    }
+    drop(taken);
     // Read again: VMs may have come and gone while this one was made, over a download.
     let mut reg = Registry::load()?;
     reg.add(name, dir)?;
@@ -320,9 +405,14 @@ fn create_vmapple(
         bail!("an arm64 VM runs on reims-vgpu's own device, with no choice of graphics");
     }
     let dir = spec.dir.clone().unwrap_or_else(|| default_dir(&spec.name));
-    if dir.exists() && std::fs::read_dir(&dir)?.next().is_some() {
-        return Err(not_empty(&dir));
-    }
+    check_free(&dir)?;
+    let disk = size_mib << 20;
+    check_fits(
+        &dir,
+        disk,
+        &format!("the VM's disk is {}", gib(disk)),
+        PUT_ELSEWHERE,
+    )?;
     // The IPSW, downloaded first where it isn't here: a download that stops leaves its part
     // for the next, and no VM.
     // The space a restore writes is checked by the restore, before it writes anything.
@@ -330,6 +420,12 @@ fn create_vmapple(
         ipsw::Found::Here(p) => p,
         ipsw::Found::Download { entry, total, have } => {
             let what = format!("macOS {} ({})", entry.version, entry.build);
+            check_fits(
+                &ipsw::dir(),
+                total,
+                &format!("the IPSW of {what} is {}", gib(total)),
+                DOWNLOAD_ELSEWHERE,
+            )?;
             restore::check_download_space(&what, total, have, &ipsw::dir(), &dir)?;
             restorer
                 .ipsws()
@@ -347,7 +443,7 @@ fn create_vmapple(
                 })?
         }
     };
-    let made = claim(&dir)?;
+    let taken = claim(&dir, progress)?;
     let result =
         make_vmapple(&spec, &ipsw, size_mib, &dir, progress, restorer, cancel).map_err(|e| {
             let kept = keep_restore_log(&dir, &spec.name);
@@ -366,7 +462,7 @@ fn create_vmapple(
                 None => e,
             }
         });
-    finish(&spec.name, &dir, made, result, progress)
+    finish(&spec.name, &dir, taken, result, progress)
 }
 
 /// Moves the log of the failed restore in `dir`, which goes, into the restore logs' directory
@@ -437,18 +533,518 @@ fn make_vmapple(
 
 /// What the VM's first boot asks of the create after the restore: one boot, in which macOS makes
 /// its Data volume by EACS and resets the VM, and then reims-restore's finish step, which
-/// reims-ctl doesn't run, so it names the step left.
+/// reims-ctl doesn't run, so it names the step left. The finish can ask for one more first boot,
+/// where that boot failed or left EACS's request behind (reims-restore's `finish_eacs`).
 fn first_boot(dir: &Path, progress: &mut dyn FnMut(&str)) {
     progress(&format!(
-        "one step is left: macOS makes its Data volume at the VM's first boot and then resets \
-         the VM, which doesn't boot again until it is finished; after that boot, stop the VM, \
-         run `reims-restore finish-eacs {}`, and the next start goes to Setup Assistant",
+        "the VM's first boot is left: macOS makes its Data volume at it and then resets the VM, \
+         which doesn't boot again until it is finished; after that boot, stop the VM and run \
+         `reims-restore finish-eacs {}`. Where it says the VM needs one more first boot, start \
+         it again and finish again after that boot; once it finishes, the next start goes to \
+         Setup Assistant",
         paths::tilde(dir)
     ));
 }
 
-/// Marks a directory a VM is being made in, until its vm.toml is written.
+/// Marks a directory a VM is being made in, until its vm.toml is written. The create holds a
+/// lock on it while it runs ([`Claim`]), so a marker no create holds is what an interrupted
+/// create left: one ended by Ctrl-C, the interface's quit or a kill, before its [`finish`].
 const CREATING: &str = ".reims-ctl-creating";
+
+/// A directory taken for a VM being made ([`claim`]).
+#[derive(Debug)]
+struct Claim {
+    /// Whether the claim made the directory, which a failed create then removes whole.
+    made: bool,
+    /// The marker, locked while the claim lives: the OS lets go of the lock as the process
+    /// ends, however it ends (flock on Unix, LockFileEx on Windows, on a descriptor or handle no
+    /// child keeps past its exec). On Unix a child forked meanwhile by another thread holds the
+    /// lock on until it execs, which [`left_by_interrupted`] waits out.
+    _marker: std::fs::File,
+}
+
+/// The marker of what an interrupted create left in `dir`, locked: `None` where `dir` holds no
+/// marker, or a running create holds it still after
+/// [`LOCK_LET_GO`](reims_restore::download::LOCK_LET_GO), the time a child forked by the process
+/// of a create that ended holds its lock on (so a running create's directory is refused that
+/// much later), or the marker cannot be opened (on Windows, one that a finished create removed
+/// while its handle stays open), or the filesystem takes no lock.
+fn left_by_interrupted(dir: &Path) -> Option<std::fs::File> {
+    let marker = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join(CREATING))
+        .ok()?;
+    let taken = reims_restore::download::try_lock_let_go(&marker);
+    matches!(taken, Ok(true)).then_some(marker)
+}
+
+/// The marker of what an interrupted create left in `dir` ([`left_by_interrupted`]), where all
+/// that `dir` holds is that create's; `Err` where it holds a VM too ([`vm_in`]), which is never
+/// taken for a leftover: a create that finished but whose marker's removal failed leaves one, as
+/// does a VM put in the directory afterwards.
+fn leftover(dir: &Path) -> Result<Option<std::fs::File>> {
+    let Some(marker) = left_by_interrupted(dir) else {
+        return Ok(None);
+    };
+    if let Some(vm) = vm_in(dir) {
+        bail!(
+            "{} is not empty: {vm}, beside {}, which a create that ended left; choose a new or \
+             empty directory",
+            dir.display(),
+            dir.join(CREATING).display()
+        );
+    }
+    Ok(Some(marker))
+}
+
+/// Says the VM `dir` holds, where it holds one: its vm.toml is there, or the registry names it.
+/// Where the registry can't be read, it may name it, and `dir` is taken to hold one, said with
+/// the read's error; a registry that doesn't exist (a host's first create) names none.
+fn vm_in(dir: &Path) -> Option<String> {
+    if std::fs::symlink_metadata(dir.join(CONFIG_FILE)).is_ok() {
+        return Some(format!("it holds a VM, its {CONFIG_FILE}"));
+    }
+    let reg = match Registry::load() {
+        Ok(reg) => reg,
+        Err(e) => {
+            return Some(format!(
+                "it may hold a VM: the list of VMs can't be read ({e:#})"
+            ));
+        }
+    };
+    let real = std::fs::canonicalize(dir).ok();
+    let same = |e: &&Entry| {
+        let theirs = std::fs::canonicalize(&e.dir).ok();
+        e.dir == dir || (real.is_some() && theirs == real)
+    };
+    let named = reg.vms.iter().find(same)?;
+    Some(format!("it holds the VM {}", named.name))
+}
+
+/// Refuses `dir` for a new VM where it holds anything but what an interrupted create left,
+/// which [`claim`] removes.
+fn check_free(dir: &Path) -> Result<()> {
+    if !dir.exists() || std::fs::read_dir(dir)?.next().is_none() || leftover(dir)?.is_some() {
+        return Ok(());
+    }
+    Err(not_empty(dir))
+}
+
+/// The largest file a FAT file system holds: 4 GiB less a byte, as its directory entries give a
+/// file's length in 32 bits. exFAT's is 16 EiB.
+const FAT_LARGEST: u64 = u32::MAX as u64;
+
+/// The least an offline installer's download takes, as the create form says ("13 to 20 GB",
+/// tui.rs): past what FAT holds in one file.
+const OFFLINE_INSTALLER: u64 = 13_000_000_000;
+
+/// What a refusal of a VM's directory, on a file system that can't hold one of its files, says
+/// to do.
+const PUT_ELSEWHERE: &str = "put the VM on another file system (--dir)";
+
+/// What a refusal of a download into the installers directory, on a file system that can't hold
+/// it, says to do.
+const DOWNLOAD_ELSEWHERE: &str = "move it to another file system for the download";
+
+/// The largest file the file system the host names `fs` holds, where that is FAT's
+/// ([`FAT_LARGEST`]): Linux's vfat, msdos and fat, macOS's msdos, Windows' FAT and FAT32. None for
+/// any other, exFAT among them.
+fn largest_file(fs: &str) -> Option<u64> {
+    ["vfat", "msdos", "fat", "fat32"]
+        .iter()
+        .any(|f| fs.eq_ignore_ascii_case(f))
+        .then_some(FAT_LARGEST)
+}
+
+/// Why `dir`, on the file system the host names `fs`, can't hold a file of `size` bytes, saying
+/// `what` that file is, its size included, and then `then`, what to do. None where it can.
+fn too_large(fs: &str, dir: &Path, size: u64, what: &str, then: &str) -> Option<String> {
+    let largest = largest_file(fs)?;
+    (size > largest).then(|| {
+        format!(
+            "{} is on a FAT file system ({fs}), which holds no file of 4 GiB or more, and {what}: \
+             {then}",
+            paths::tilde(dir)
+        )
+    })
+}
+
+/// Refuses a file of `size` bytes in `dir` where its file system can't hold one that large
+/// ([`too_large`]), before a download or a copy starts. A write past a FAT file's largest fails;
+/// QEMU stops a VM only where a write finds the disk full, and gives the guest any other write's
+/// failure ([`crate::runtime::DiskFull`]), so a VM whose disk grew past it would see its writes
+/// fail, and macOS's installer fail part way. Where the host names no file system for `dir` or
+/// the nearest directory above it that exists, `dir` is taken to hold it.
+fn check_fits(dir: &Path, size: u64, what: &str, then: &str) -> Result<()> {
+    match file_system(dir).and_then(|fs| too_large(&fs, dir, size, what, then)) {
+        Some(why) => bail!("{why}"),
+        None => Ok(()),
+    }
+}
+
+/// The file system `dir` is on, or the nearest directory above it that exists, as the host names
+/// it ([`copy::file_system_of`]); in a test, as the test gives it where it gives one.
+fn file_system(dir: &Path) -> Option<String> {
+    #[cfg(test)]
+    if let Some(fs) = tests::given_file_system(dir) {
+        return Some(fs);
+    }
+    copy::file_system_of(dir.ancestors().find(|p| p.exists())?)
+}
+
+/// Refuses `dir` for a VM whose disk can grow past what its file system holds in a file
+/// ([`check_fits`]): a new disk, which grows to its size, or a copy of one, which grows to its
+/// guest's size where that is more than its length, as a qcow2 image's is. A disk used in place
+/// stays where it is, and is refused where its own directory can't hold it
+/// ([`check_image_fits`]). A disk of another format than qcow2 or raw is converted to qcow2 in
+/// the VM's directory, copied or not, and grows to its guest's size, `foreign`'s.
+fn check_disk_fits(spec: &Spec, dir: &Path, foreign: Option<&Foreign>) -> Result<()> {
+    if let (Some(DiskSource::Existing { path, .. }), Some(f)) = (&spec.disk, foreign) {
+        let Some(size) = f.virtual_size else {
+            return Ok(());
+        };
+        return check_fits(
+            dir,
+            size,
+            &format!(
+                "the qcow2 copy of {} grows to {}",
+                file_name(path),
+                gib(size)
+            ),
+            PUT_ELSEWHERE,
+        );
+    }
+    match &spec.disk {
+        Some(DiskSource::New { size_mib }) => {
+            let size = *size_mib << 20;
+            check_fits(
+                dir,
+                size,
+                &format!("the VM's disk grows to {}", gib(size)),
+                PUT_ELSEWHERE,
+            )
+        }
+        Some(DiskSource::Existing {
+            path,
+            mode: ImportMode::Copy,
+        }) => {
+            let len = std::fs::metadata(path)
+                .with_context(|| format!("read {}", path.display()))?
+                .len();
+            let format = ImageFormat::detect(path)?;
+            let size = format.guest_bytes(path)?.max(len);
+            let grows = if format == ImageFormat::Qcow2 {
+                "grows to"
+            } else {
+                "is"
+            };
+            check_fits(
+                dir,
+                size,
+                &format!("the copy of {} {grows} {}", file_name(path), gib(size)),
+                PUT_ELSEWHERE,
+            )
+        }
+        Some(DiskSource::Existing {
+            path,
+            mode: ImportMode::InPlace,
+        }) => check_image_fits(path, ImageFormat::detect(path)?),
+        None => Ok(()),
+    }
+}
+
+/// Refuses the disk image at `path`, of `format`, used where it is, where its directory's file
+/// system can't hold it at its guest's size ([`check_fits`]): a qcow2 image, which QEMU grows
+/// as the guest writes. A raw image is as long as its guest's disk already. A create checks a
+/// disk used in place, and a start every VM's disk, which may have been moved since; an image
+/// whose header doesn't read is QEMU's to refuse.
+pub fn check_image_fits(path: &Path, format: ImageFormat) -> Result<()> {
+    if format != ImageFormat::Qcow2 {
+        return Ok(());
+    }
+    let (Some(dir), Ok(m), Ok(guest)) = (
+        path.parent(),
+        std::fs::metadata(path),
+        format.guest_bytes(path),
+    ) else {
+        return Ok(());
+    };
+    let size = guest.max(m.len());
+    check_fits(
+        dir,
+        size,
+        &format!("the disk {} grows to {}", file_name(path), gib(size)),
+        "move it to another file system",
+    )
+}
+
+/// What a start of a VM whose disk is neither qcow2 nor raw says to do with the converted copy
+/// ([`check_disk_format`]).
+pub const MAKE_A_VM_OF_THE_COPY: &str =
+    "make a VM of the copy (reims-ctl create <name> --disk <new>.qcow2)";
+
+/// Refuses the disk image at `path` where QEMU's probe, `qemu-img info`'s, reads it as neither
+/// qcow2 nor raw: a VDI, VMDK, VHD, VHDX or UDIF DMG among them. QEMU is given a VM's disk as
+/// the [`ImageFormat`] its settings name, which [`ImageFormat::detect`] reads as qcow2 by its
+/// magic and as raw otherwise, so the guest would see such an image's own bytes as its disk,
+/// with no partitions it knows, and an installer told to erase it would overwrite the image.
+/// Says how to convert it to qcow2, then `then`. A start checks every VM's disk, which a VM
+/// made by an older reims-ctl or edited by hand can hold: converting it there would change which
+/// file the VM runs on unasked. A create converts such a disk ([`foreign_disk`]). Where qemu-img
+/// isn't there or doesn't open the image, the disk goes on as `detect` reads it. `profile` names
+/// the QEMU whose qemu-img reads it.
+pub fn check_disk_format(path: &Path, profile: Profile, then: &str) -> Result<()> {
+    let Ok(img) = install::qemu_img(profile) else {
+        return Ok(());
+    };
+    let Some(Probe { format, .. }) = probe(&img, path) else {
+        return Ok(());
+    };
+    if format == "qcow2" || format == "raw" {
+        return Ok(());
+    }
+    bail!(
+        "{} is a {format} image: a VM's disk is qcow2 or raw, and the guest would see this \
+         file's bytes as its disk, not the disk in it, and could overwrite it. Convert it, `{} \
+         convert -O qcow2 {} <new>.qcow2`, and {then}",
+        paths::tilde(path),
+        crate::qemu::quote(&img.to_string_lossy()),
+        crate::qemu::quote(&path.to_string_lossy())
+    )
+}
+
+/// What QEMU's probe, `qemu-img info`, reads of an image, shared with a QEMU that may hold it
+/// open.
+struct Probe {
+    /// Its format, by qemu-img's name: "qcow2", "raw", "vmdk".
+    format: String,
+    /// Its guest's disk's size.
+    virtual_size: Option<u64>,
+    /// Whether its data is encrypted.
+    encrypted: bool,
+    /// The backing file it reads beneath its own data, as it names it.
+    backing: Option<String>,
+    /// How many snapshots it holds.
+    snapshots: usize,
+}
+
+/// What QEMU's probe reads of the image at `path` ([`Probe`]): none where qemu-img doesn't open
+/// it. qemu-img opens no backing file of it (BDRV_O_NO_BACKING).
+fn probe(img: &Path, path: &Path) -> Option<Probe> {
+    let info = qemu_img_json(img, &["info", "--output=json", "-U"], path)?;
+    Some(Probe {
+        format: info.get("format")?.as_str()?.to_owned(),
+        virtual_size: info.get("virtual-size").and_then(|v| v.as_u64()),
+        encrypted: info.get("encrypted").and_then(|v| v.as_bool()) == Some(true),
+        backing: info
+            .get("backing-filename")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        snapshots: info
+            .get("snapshots")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len),
+    })
+}
+
+/// What qemu-img at `img` answers in JSON to `args` then `path`, made absolute so that a name
+/// starting with `-` is no option: none where it fails.
+fn qemu_img_json(img: &Path, args: &[&str], path: &Path) -> Option<serde_json::Value> {
+    let path = std::path::absolute(path).ok()?;
+    let out = Command::new(img)
+        .args(args)
+        .arg(&path)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+/// Whether QEMU's probe reads the disk image at `path` as neither qcow2 nor raw, which a create
+/// converts ([`foreign_disk`]), with the qemu-img of `profile`'s QEMU.
+pub fn is_foreign(path: &Path, profile: Profile) -> bool {
+    let Ok(img) = install::qemu_img(profile) else {
+        return false;
+    };
+    probe(&img, path).is_some_and(|p| p.format != "qcow2" && p.format != "raw")
+}
+
+/// A disk image QEMU's probe reads as neither qcow2 nor raw, which a create converts to qcow2 in
+/// the VM's directory ([`foreign_disk`]).
+pub struct Foreign {
+    /// Its format, by qemu-img's name.
+    pub format: String,
+    /// Its guest's disk's size, which the qcow2 copy grows to.
+    pub virtual_size: Option<u64>,
+    /// The bytes the qcow2 copy takes at first, as `qemu-img measure` reads them.
+    pub needed: Option<u64>,
+    /// The qemu-img that read it, which converts it.
+    img: PathBuf,
+}
+
+/// The disk image at `path` where QEMU's probe reads it as neither qcow2 nor raw
+/// ([`check_disk_format`]), which a create converts ([`convert_disk`]): none where qemu-img
+/// isn't there or doesn't open it, where it goes on as [`ImageFormat::detect`] reads it, or
+/// where it is qcow2 or raw. Refuses one whose conversion would not be the same disk, saying
+/// why: encrypted, whose key reims-ctl doesn't take; over a backing file, which the conversion
+/// would flatten into it; holding snapshots, which it would drop. `profile` names the QEMU whose
+/// qemu-img reads it.
+pub fn foreign_disk(path: &Path, profile: Profile) -> Result<Option<Foreign>> {
+    let Ok(img) = install::qemu_img(profile) else {
+        return Ok(None);
+    };
+    let Some(p) = probe(&img, path) else {
+        return Ok(None);
+    };
+    if p.format == "qcow2" || p.format == "raw" {
+        return Ok(None);
+    }
+    let what = format!("{} is a {} image", paths::tilde(path), p.format);
+    let yourself = format!(
+        "`{} convert -O qcow2 {} <new>.qcow2`",
+        crate::qemu::quote(&img.to_string_lossy()),
+        crate::qemu::quote(&path.to_string_lossy())
+    );
+    if p.encrypted {
+        bail!(
+            "{what}, encrypted, which reims-ctl doesn't convert: it takes no image's key. Give a \
+             decrypted copy of it"
+        );
+    }
+    if let Some(b) = &p.backing {
+        bail!(
+            "{what} over a backing file ({b}), which reims-ctl doesn't convert: the conversion \
+             would flatten the two into one disk. To use that disk, flatten it yourself, \
+             {yourself}, and give the copy"
+        );
+    }
+    if p.snapshots > 0 {
+        bail!(
+            "{what} holding {} snapshot{}, which reims-ctl doesn't convert: the conversion keeps \
+             the disk as it is now and drops them. To use one state, convert it yourself, \
+             {yourself} (with -l <snapshot> for a snapshot's), and give the copy",
+            p.snapshots,
+            if p.snapshots == 1 { "" } else { "s" }
+        );
+    }
+    let needed = qemu_img_json(
+        &img,
+        &["measure", "--output=json", "-U", "-O", "qcow2"],
+        path,
+    )
+    .and_then(|m| m.get("required")?.as_u64());
+    Ok(Some(Foreign {
+        format: p.format,
+        virtual_size: p.virtual_size,
+        needed,
+        img,
+    }))
+}
+
+/// Refuses to convert `path`, `f`, into `dir` where the file system there has less room than
+/// its qcow2 copy takes at first, before anything is downloaded, copied or made.
+fn check_room(f: &Foreign, path: &Path, dir: &Path) -> Result<()> {
+    let Some(need) = f.needed else {
+        return Ok(());
+    };
+    let free = reims_restore::pipeline::free_space(dir)?;
+    if need > free {
+        bail!(
+            "not enough space to convert {}: its qcow2 copy takes {}, and {} has {} free",
+            file_name(path),
+            reims_util::size(need),
+            paths::tilde(dir),
+            reims_util::size(free)
+        );
+    }
+    Ok(())
+}
+
+/// Converts the disk image `src` to qcow2 in `dir`, as `<stem>.qcow2`, named relative to it:
+/// `f`, a format a VM doesn't run on ([`foreign_disk`]). The original is only read. It says how
+/// much it writes first, then how far it is ([`convert_told`]), and writes beside the copy and
+/// renames it over; where the conversion fails or `cancel` is set (Ctrl-C, or the interface
+/// quitting), qemu-img is stopped and what it wrote removed.
+fn convert_disk(
+    src: &Path,
+    f: &Foreign,
+    dir: &Path,
+    stem: &str,
+    progress: &mut dyn FnMut(&str),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(PathBuf, ImageFormat)> {
+    let name = format!("{stem}.qcow2");
+    let dst = std::path::absolute(dir.join(&name))?;
+    let part = dst.with_file_name(format!("{name}.part"));
+    let src = std::path::absolute(src)?;
+    let (shown, needed) = (file_name(&src), f.needed.map(reims_util::size));
+    progress(&format!(
+        "converting {shown}, a {} image, to qcow2 in the VM's directory{}",
+        f.format,
+        needed
+            .as_ref()
+            .map(|n| format!(": {n} to write"))
+            .unwrap_or_default()
+    ));
+    let of = needed.map(|n| format!(" of {n}")).unwrap_or_default();
+    let doing = format!("converting {shown} to qcow2");
+    // Read as the format the probe named, as a VM would have.
+    let args = ["convert", "-p", "-f", f.format.as_str(), "-O", "qcow2"];
+    if let Err(e) = convert_told(
+        &f.img,
+        &args,
+        &src,
+        &part,
+        &doing,
+        &of,
+        progress,
+        Some(cancel),
+    ) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&part, &dst) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e).with_context(|| format!("rename {}", part.display()));
+    }
+    Ok((PathBuf::from(name), ImageFormat::Qcow2))
+}
+
+/// `bytes` in GiB, as reims-ctl takes a disk's size: "64 GiB", "4.5 GiB".
+fn gib(bytes: u64) -> String {
+    let g = bytes as f64 / (1u64 << 30) as f64;
+    if g.fract() == 0.0 {
+        format!("{g} GiB")
+    } else {
+        format!("{g:.1} GiB")
+    }
+}
+
+/// Removes everything in `dir` but the entry named `keep`: each entry it can, then the first
+/// error, if any.
+fn empty(dir: &Path, keep: Option<&std::ffi::OsStr>) -> std::io::Result<()> {
+    let mut first = Ok(());
+    for e in std::fs::read_dir(dir)? {
+        let removed = e.and_then(|e| {
+            if keep == Some(e.file_name().as_os_str()) {
+                return Ok(());
+            }
+            if e.file_type()?.is_dir() {
+                std::fs::remove_dir_all(e.path())
+            } else {
+                std::fs::remove_file(e.path())
+            }
+        });
+        if first.is_ok() {
+            first = removed;
+        }
+    }
+    first
+}
 
 fn not_empty(dir: &Path) -> anyhow::Error {
     anyhow::anyhow!(
@@ -459,20 +1055,70 @@ fn not_empty(dir: &Path) -> anyhow::Error {
 
 /// Takes `dir` for a VM being made: makes it, or takes it as it is where it is empty, and marks
 /// it, so that another create into it finds it taken, though its own check came before this
-/// one's download. Returns whether it was made, which a failed create removes whole.
-fn claim(dir: &Path) -> Result<bool> {
+/// one's download. A directory an interrupted create left is emptied and taken: everything in
+/// it is that create's, as a claim takes only a new or empty directory, but where it holds a VM
+/// ([`leftover`]). Its downloads are not in it but in the installers' directory, where the next
+/// create's download carries on.
+fn claim(dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<Claim> {
     let made = !dir.exists();
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     if std::fs::read_dir(dir)?.next().is_some() {
-        return Err(not_empty(dir));
+        let Some(marker) = leftover(dir)? else {
+            return Err(not_empty(dir));
+        };
+        progress(&format!(
+            "removing what an interrupted create left in {}",
+            paths::tilde(dir)
+        ));
+        let what = format!(
+            "remove what an interrupted create left in {}",
+            dir.display()
+        );
+        empty(dir, Some(CREATING.as_ref())).context(what)?;
+        return Ok(Claim {
+            made: false,
+            _marker: marker,
+        });
     }
-    // Of two creates that both found it empty, the second finds the first's mark.
-    std::fs::OpenOptions::new()
+    // Of two creates that both found it empty, the second finds the first's mark, or, where it
+    // took the mark for a leftover before the first locked it, the first finds it locked.
+    let marker = std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .open(dir.join(CREATING))
         .map_err(|_| not_empty(dir))?;
-    Ok(made)
+    // A filesystem that takes no lock leaves the marker unlocked, and a later create finds the
+    // directory taken.
+    if let Err(std::fs::TryLockError::WouldBlock) = marker.try_lock() {
+        return Err(not_empty(dir));
+    }
+    Ok(Claim {
+        made,
+        _marker: marker,
+    })
+}
+
+/// The number of the macOS `asked` names, as `--macos` takes it, without a download: a number
+/// ("26") or a release ("26.6.2") by itself, a name ("tahoe") or `latest` by reims-util's list of
+/// `versions`, newest first. None for a build ("25G83"), which only its download names, or where
+/// the list cannot be read.
+fn asked_major(
+    asked: &str,
+    versions: &dyn Fn() -> Result<Vec<reims_util::Version>>,
+) -> Option<u32> {
+    let a = asked.trim();
+    let first = a.split('.').next().unwrap_or_default();
+    if !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()) {
+        return first.parse().ok();
+    }
+    let list = versions().ok()?;
+    let v = if a.eq_ignore_ascii_case("latest") {
+        list.first()
+    } else {
+        list.iter().find(|v| v.slug.eq_ignore_ascii_case(a))
+    }?;
+    v.number().split('.').next()?.parse().ok()
 }
 
 fn base_config(spec: &Spec, profile: Profile, disk: PathBuf, disk_format: ImageFormat) -> VmConfig {
@@ -565,22 +1211,24 @@ fn image_beside(disk: &Path) -> Option<PathBuf> {
 /// image beside the disk presents ([`image_beside`]), with that image. The VM's image is made to
 /// present it, so the disk's macOS boots on the Mac it knows and opens no Setup Assistant, which
 /// would hold up its shutdowns ([`new_mac_note`]). None for a copy of the disk of a VM reims-ctl
-/// has ([`vm_with_disk`]): that copy runs beside the VM, so it is a Mac of its own, as two VMs
-/// running as one Mac would be one Mac to Apple's services, which know a Mac by its serial
-/// number, MLB and ROM. A VM given that disk in place runs the VM's own macOS, never beside it
-/// (runtime.rs refuses a start on a disk another VM runs on), so it keeps the Mac. `progress`
-/// hears why an image beside the disk is not taken.
-fn disks_mac(spec: &Spec, progress: &mut dyn FnMut(&str)) -> Option<(PathBuf, Identity)> {
-    let Some(DiskSource::Existing { path, mode }) = &spec.disk else {
+/// has, `copy_of` ([`copy_of_a_vm`]): that copy runs beside the VM, so it is a Mac of its own,
+/// as two VMs running as one Mac would be one Mac to Apple's services, which know a Mac by its
+/// serial number, MLB and ROM. A VM given that disk in place runs the VM's own macOS, never
+/// beside it (runtime.rs refuses a start on a disk another VM runs on), so it keeps the Mac.
+/// `progress` hears why an image beside the disk is not taken.
+fn disks_mac(
+    spec: &Spec,
+    copy_of: Option<&str>,
+    progress: &mut dyn FnMut(&str),
+) -> Option<(PathBuf, Identity)> {
+    let Some(DiskSource::Existing { path, .. }) = &spec.disk else {
         return None;
     };
     if spec.opencore.is_some() {
         return None;
     }
     let image = image_beside(path)?;
-    if *mode == ImportMode::Copy
-        && let Some(vm) = vm_with_disk(path)
-    {
+    if let Some(vm) = copy_of {
         progress(&format!(
             "this is a copy of {vm}'s disk, so it runs beside {vm} as a Mac of its own"
         ));
@@ -601,13 +1249,25 @@ fn disks_mac(spec: &Spec, progress: &mut dyn FnMut(&str)) -> Option<(PathBuf, Id
     }
 }
 
-/// The VM of those reims-ctl has whose disk `disk` is, by name.
-fn vm_with_disk(disk: &Path) -> Option<String> {
-    let disk = std::fs::canonicalize(disk).ok()?;
-    Registry::load().ok()?.vms.iter().find_map(|e| {
-        let vm = Vm::load(&e.dir).ok()?;
-        let theirs = std::fs::canonicalize(vm.path(&vm.config.disk)).ok()?;
-        (theirs == disk).then(|| e.name.clone())
+/// The VM of those reims-ctl has whose disk the spec's copied disk is, where the image beside the
+/// disk would otherwise present its Mac ([`disks_mac`]); none for any other disk.
+fn copy_of_a_vm(spec: &Spec) -> Result<Option<String>> {
+    match &spec.disk {
+        Some(DiskSource::Existing {
+            path,
+            mode: ImportMode::Copy,
+        }) if spec.opencore.is_none() && image_beside(path).is_some() => vm_with_disk(path),
+        _ => Ok(None),
+    }
+}
+
+/// The VM of those reims-ctl has whose disk `disk` is, by name: an error where that can't be
+/// told ([`crate::runtime::other_using`]).
+fn vm_with_disk(disk: &Path) -> Result<Option<String>> {
+    let disk = std::fs::canonicalize(disk).with_context(|| format!("read {}", disk.display()))?;
+    let whether = format!("{} is a VM's disk", paths::tilde(&disk));
+    crate::runtime::other_using(None, &whether, |vm| {
+        std::fs::canonicalize(vm.path(&vm.config.disk)).is_ok_and(|theirs| theirs == disk)
     })
 }
 
@@ -625,14 +1285,26 @@ fn mac_of_rom(rom: &str) -> Option<String> {
     })
 }
 
+/// What [`make_q35`] is given beside the spec: the macOS version, where an installer was
+/// downloaded for it; the VM whose disk the spec's copied disk is ([`copy_of_a_vm`]); a disk of
+/// another format than qcow2 or raw, which is converted ([`foreign_disk`]); and the flag that
+/// stops a conversion.
+struct Made<'a> {
+    macos: Option<&'a str>,
+    copy_of: Option<&'a str>,
+    foreign: Option<&'a Foreign>,
+    cancel: &'a std::sync::atomic::AtomicBool,
+}
+
 /// Makes an x86-64 VM on `graphics`, which its settings save by name.
 fn make_q35(
     spec: &Spec,
     graphics: Graphics,
     dir: &Path,
-    macos: Option<&str>,
+    made: &Made,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Vm> {
+    let macos = made.macos;
     // The disk.
     let (disk, disk_format) = match spec.disk.clone() {
         Some(DiskSource::New { size_mib }) => {
@@ -651,9 +1323,21 @@ fn make_q35(
             )?;
             (PathBuf::from("disk.qcow2"), ImageFormat::Qcow2)
         }
-        Some(DiskSource::Existing { path, mode }) => {
-            import_disk(&path, mode, dir, "disk", progress)?
-        }
+        Some(DiskSource::Existing { path, mode }) => match made.foreign {
+            Some(f) => {
+                if mode == ImportMode::InPlace {
+                    progress(&format!(
+                        "{} is a {} image, which no VM runs on in place: it is converted into \
+                         the VM's directory, the original stays as it is, and the VM runs on \
+                         the copy",
+                        file_name(&path),
+                        f.format
+                    ));
+                }
+                convert_disk(&path, f, dir, "disk", progress, made.cancel)?
+            }
+            None => import_disk(&path, mode, dir, "disk", progress)?,
+        },
         None => bail!("give the VM a disk: a new one's size, or an existing image"),
     };
 
@@ -662,7 +1346,7 @@ fn make_q35(
     // of its own. A Mac's ROM is its first network card's address: a new Mac's ROM is the VM's
     // card's, and a VM presenting the disk's Mac takes that Mac's ROM for its card, unless a MAC
     // was given.
-    let kept = disks_mac(spec, progress);
+    let kept = disks_mac(spec, made.copy_of, progress);
     let mac = spec
         .mac
         .clone()
@@ -675,8 +1359,9 @@ fn make_q35(
             match &kept {
                 Some((beside, id)) => {
                     progress(&format!(
-                        "presenting the Mac macOS on this disk ran on, which {} presents",
-                        paths::tilde(beside)
+                        "presenting the Mac {} presents, the one macOS on this disk ran on: {}",
+                        paths::tilde(beside),
+                        reims_util::mac_named(&id.model)
                     ));
                     reims_util::opencore_presenting(&image, id, &kexts, progress)?;
                 }
@@ -701,6 +1386,17 @@ fn make_q35(
                 }
             );
             copy::file(src, &dir.join(&name), progress)?;
+            // The Mac it presents was chosen for the macOS it was made for, which may not be
+            // the disk's.
+            match opencore::Config::read(&dir.join(&name), format).and_then(|c| c.identity()) {
+                Ok(id) => progress(&format!(
+                    "the OpenCore image given presents {}",
+                    reims_util::mac_named(&id.model)
+                )),
+                Err(e) => progress(&format!(
+                    "could not read the Mac the OpenCore image given presents: {e:#}"
+                )),
+            }
             (PathBuf::from(name), format)
         }
     };
@@ -730,6 +1426,7 @@ fn make_q35(
         cpu_model: default_cpu_model(),
         cpu_flags: default_cpu_flags(),
         disk_controller: DiskController::Ahci,
+        disk_cache: spec.disk_cache.unwrap_or_default(),
         disk_port: 3,
     });
     Ok(Vm {
@@ -745,6 +1442,15 @@ fn import_disk(
     stem: &str,
     progress: &mut dyn FnMut(&str),
 ) -> Result<(PathBuf, ImageFormat)> {
+    if crate::vm::is_windows_raw_device(src) {
+        if mode != ImportMode::InPlace {
+            bail!(
+                "raw Windows disk/partition {} can only be used in-place (--disk-mode in-place)",
+                src.display()
+            );
+        }
+        return Ok((src.to_path_buf(), ImageFormat::Raw));
+    }
     if !src.is_file() {
         bail!("the disk {} does not exist", src.display());
     }
@@ -762,6 +1468,23 @@ fn import_disk(
             let name = format!("{stem}.{ext}");
             copy::file(&src, &dir.join(&name), progress)?;
             let _ = crate::os::make_writable(&dir.join(&name));
+            // The snapshots reims-ctl kept inside the disk are its VM's: their records stay with
+            // it, and the copy has no use for them.
+            if format == ImageFormat::Qcow2 {
+                match crate::snapshot::drop_carried(&dir.join(&name), Profile::Q35X86_64) {
+                    Ok(0) => {}
+                    Ok(n) => progress(&format!(
+                        "left out the {n} snapshot{} its VM keeps inside {}: they stay that VM's",
+                        if n == 1 { "" } else { "s" },
+                        file_name(&src)
+                    )),
+                    Err(e) => progress(&format!(
+                        "could not leave out the snapshots its VM keeps inside {}, which take \
+                         space in the copy: {e:#}",
+                        file_name(&src)
+                    )),
+                }
+            }
             (PathBuf::from(name), format)
         }
     })
@@ -797,7 +1520,8 @@ pub fn is_dmg(p: &Path) -> Result<bool> {
 /// ADC ones never.
 ///
 /// The conversion writes the whole raw image, which no reflink can make from a DMG, so it says so
-/// first with the image's size, then how far it is, as a long full copy does ([`copy`]).
+/// first with the image's size, then how far it is, as a long full copy does ([`copy`]). A raw
+/// image `dir`'s file system can't hold, on FAT, is refused before it is written ([`check_fits`]).
 pub fn installer_media(src: &Path, dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<PathBuf> {
     if !is_dmg(src)? {
         return Ok(src.to_path_buf());
@@ -846,6 +1570,14 @@ fn convert_dmg(src: &Path, dst: &Path, progress: &mut dyn FnMut(&str)) -> Result
     let img = install::qemu_img(Profile::Q35X86_64)?;
     let name = file_name(src);
     let total = raw_size(&img, src);
+    if let (Some(t), Some(dir)) = (total, dst.parent()) {
+        check_fits(
+            dir,
+            t,
+            &format!("the raw copy of {name} is {}", gib(t)),
+            "convert it to a raw image on another file system, which the VM uses in place",
+        )?;
+    }
     let of = total
         .map(|t| format!(" of {}", reims_util::size(t)))
         .unwrap_or_default();
@@ -855,8 +1587,28 @@ fn convert_dmg(src: &Path, dst: &Path, progress: &mut dyn FnMut(&str)) -> Result
             .map(|t| format!(", {}", reims_util::size(t)))
             .unwrap_or_default()
     ));
-    let mut child = Command::new(&img)
-        .args(["convert", "-p", "-f", "dmg", "-O", "raw"])
+    let args = ["convert", "-p", "-f", "dmg", "-O", "raw"];
+    let doing = format!("converting {name} to a raw image");
+    convert_told(&img, &args, src, dst, &doing, &of, progress, None)
+}
+
+/// Runs the qemu-img at `img` with `args`, then `src` and `dst`, a `convert -p`, telling
+/// `progress` how far it is, "`doing`: N%`of`", each whole percent, at most once a second but
+/// for the first and the last. Where `cancel` is set, it stops qemu-img and fails.
+#[allow(clippy::too_many_arguments)]
+fn convert_told(
+    img: &Path,
+    args: &[&str],
+    src: &Path,
+    dst: &Path,
+    doing: &str,
+    of: &str,
+    progress: &mut dyn FnMut(&str),
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<()> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut child = Command::new(img)
+        .args(args)
         .arg(src)
         .arg(dst)
         .stdin(Stdio::null())
@@ -872,36 +1624,59 @@ fn convert_dmg(src: &Path, dst: &Path, progress: &mut dyn FnMut(&str)) -> Result
         }
         s
     });
-    let mut shown: Option<(u64, Instant)> = None;
+    // Read on a thread of its own, so that a set `cancel` is seen while qemu-img prints nothing.
     let mut out = child.stdout.take().context("qemu-img's output")?;
-    let (mut buf, mut line) = ([0u8; 256], Vec::new());
-    loop {
-        let n = match out.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        for &b in &buf[..n] {
-            if b != b'\r' && b != b'\n' {
-                line.push(b);
-                continue;
-            }
-            let Some(pct) = convert_percent(&String::from_utf8_lossy(&line)) else {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let out_thread = std::thread::spawn(move || {
+        let (mut buf, mut line) = ([0u8; 256], Vec::new());
+        loop {
+            let n = match out.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            for &b in &buf[..n] {
+                if b != b'\r' && b != b'\n' {
+                    line.push(b);
+                    continue;
+                }
+                if let Some(pct) = convert_percent(&String::from_utf8_lossy(&line))
+                    && tx.send(pct).is_err()
+                {
+                    return;
+                }
                 line.clear();
-                continue;
-            };
-            line.clear();
-            let due = match shown {
-                None => true,
-                Some((p, t)) => p != pct && (pct == 100 || t.elapsed() >= Duration::from_secs(1)),
-            };
-            if due {
-                shown = Some((pct, Instant::now()));
-                progress(&format!("converting {name} to a raw image: {pct}%{of}"));
             }
         }
+    });
+    let mut shown: Option<(u64, Instant)> = None;
+    let mut stopped = false;
+    loop {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+            let _ = child.kill();
+            stopped = true;
+            break;
+        }
+        let pct = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(pct) => pct,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let due = match shown {
+            None => true,
+            Some((p, t)) => p != pct && (pct == 100 || t.elapsed() >= Duration::from_secs(1)),
+        };
+        if due {
+            shown = Some((pct, Instant::now()));
+            progress(&format!("{doing}: {pct}%{of}"));
+        }
     }
+    drop(rx);
     let status = child.wait()?;
+    let _ = out_thread.join();
     let err = err_thread.join().unwrap_or_default();
+    if stopped {
+        bail!("qemu-img was stopped");
+    }
     if !status.success() {
         bail!("qemu-img failed: {}", err.trim());
     }
@@ -959,6 +1734,684 @@ fn own_firmware(opencore: &Path) -> Result<(PathBuf, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The macOS `--macos` asks for is known before its download by its number, its release, its
+    /// name or `latest`, the newest of reims-util's list; a build is not, nor a name where the
+    /// list can't be read. A create refuses macOS 13 and later before its download on a CPU
+    /// without AVX2 by it (crate::host::without_avx2).
+    #[test]
+    fn the_asked_macos_is_known_before_its_download_but_a_build_s() {
+        let v = |name: &str, slug: &str| reims_util::Version {
+            name: name.into(),
+            slug: slug.into(),
+        };
+        let list = || -> Result<Vec<reims_util::Version>> {
+            Ok(vec![
+                v("macOS Tahoe 26", "tahoe"),
+                v("macOS Sequoia 15", "sequoia"),
+            ])
+        };
+        assert_eq!(asked_major("26", &list), Some(26));
+        assert_eq!(asked_major("26.6.2", &list), Some(26));
+        assert_eq!(asked_major("15.7.4", &list), Some(15));
+        assert_eq!(asked_major("tahoe", &list), Some(26));
+        assert_eq!(asked_major("Sequoia", &list), Some(15));
+        assert_eq!(asked_major("latest", &list), Some(26));
+        assert_eq!(asked_major("25G83", &list), None);
+        assert_eq!(asked_major("tahoe", &|| bail!("no reims-util")), None);
+    }
+
+    thread_local! {
+        /// The file systems a test gives directories ([`on_file_system`]).
+        static FILE_SYSTEMS: std::cell::RefCell<Vec<(PathBuf, String)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The file system the test running on this thread gave `dir`, or a directory above it.
+    pub(super) fn given_file_system(dir: &Path) -> Option<String> {
+        FILE_SYSTEMS.with(|g| {
+            (g.borrow().iter())
+                .find(|(d, _)| dir.starts_with(d))
+                .map(|(_, fs)| fs.clone())
+        })
+    }
+
+    /// Has each directory of `dirs`, and every one below it, on the file system the host names
+    /// as given, for [`file_system`], until the guard returned drops.
+    fn on_file_system(dirs: &[(&Path, &str)]) -> GivenFileSystems {
+        let given = dirs.iter().map(|(d, fs)| (d.to_path_buf(), fs.to_string()));
+        FILE_SYSTEMS.with(|g| *g.borrow_mut() = given.collect());
+        GivenFileSystems
+    }
+
+    /// Ends what [`on_file_system`] gave as it drops.
+    struct GivenFileSystems;
+
+    impl Drop for GivenFileSystems {
+        fn drop(&mut self) {
+            FILE_SYSTEMS.with(|g| g.borrow_mut().clear());
+        }
+    }
+
+    /// A FAT file system, as each host names one, holds no file of 4 GiB or more, and says so
+    /// with what the file is and what to do; exFAT, and every other file system, holds any.
+    #[test]
+    fn only_fat_holds_no_file_of_4_gib() {
+        let dir = Path::new("/media/u/STICK/vms/t");
+        let what = "the VM's disk grows to 128 GiB";
+        for fs in ["vfat", "msdos", "fat", "FAT", "FAT32"] {
+            assert_eq!(too_large(fs, dir, FAT_LARGEST, what, PUT_ELSEWHERE), None);
+            assert_eq!(
+                too_large(fs, dir, FAT_LARGEST + 1, what, PUT_ELSEWHERE),
+                Some(format!(
+                    "{} is on a FAT file system ({fs}), which holds no file of 4 GiB or more, and \
+                     the VM's disk grows to 128 GiB: put the VM on another file system (--dir)",
+                    paths::tilde(dir)
+                ))
+            );
+        }
+        for fs in [
+            "exfat", "exFAT", "ntfs", "NTFS", "fuseblk", "apfs", "btrfs", "ext4",
+        ] {
+            assert_eq!(
+                too_large(fs, dir, u64::MAX, what, PUT_ELSEWHERE),
+                None,
+                "{fs}"
+            );
+        }
+        assert_eq!(gib(4 << 30), "4 GiB");
+        assert_eq!(gib(9 << 29), "4.5 GiB");
+    }
+
+    /// A DMG installer's raw copy that the VM's directory, on FAT, can't hold is refused before
+    /// qemu-img writes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_dmg_s_raw_copy_past_what_fat_holds_is_refused_before_it_is_written() {
+        let env = crate::testenv::Env::new("installer-fat");
+        let bin = env.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let wrote = env.root.join("wrote");
+        let script = format!(
+            "#!/bin/sh\ncase \"$1\" in\ninfo) echo '{{\"virtual-size\": {}}}' ;;\n\
+             *) touch '{}' ;;\nesac\n",
+            8u64 << 30,
+            wrote.display()
+        );
+        crate::testenv::program(&bin.join("qemu-img"), &script);
+        env.set("REIMS_CTL_QEMU", bin.join("qemu-system-x86_64"));
+        let dmg = env.root.join("Install.dmg");
+        let mut udif = vec![0u8; 4096];
+        udif[4096 - 512..4096 - 508].copy_from_slice(b"koly");
+        std::fs::write(&dmg, &udif).unwrap();
+        let dir = env.root.join("vms/t");
+        std::fs::create_dir_all(&dir).unwrap();
+        let _given = on_file_system(&[(&dir, "FAT32")]);
+        let e = installer_media(&dmg, &dir, &mut |_| {}).unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            format!(
+                "{} is on a FAT file system (FAT32), which holds no file of 4 GiB or more, and the \
+                 raw copy of Install.dmg is 8 GiB: convert it to a raw image on another file \
+                 system, which the VM uses in place",
+                paths::tilde(&dir)
+            )
+        );
+        assert!(!wrote.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    /// An x86-64 create refuses a VM's directory on FAT, which holds no file of 4 GiB or more,
+    /// for a disk that can grow past that, a new one or a copy of a qcow2 image, and an offline
+    /// installer's download into an installers directory on FAT, before anything runs or is
+    /// made: reims-util has not run, and the VM's directory is not there. A disk of less fits,
+    /// and on exFAT any does.
+    #[test]
+    fn an_x86_create_refuses_what_fat_can_t_hold_before_anything_runs() {
+        use crate::host::{Arch, Os};
+        let env = crate::testenv::Env::new("create-fat");
+        let ran = env.root.join("ran");
+        let script = format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran.display());
+        let util = crate::testenv::program(&env.root.join("reims-util"), &script);
+        env.set("REIMS_CTL_UTIL", &util);
+        let (stick, dir) = (env.root.join("stick"), env.root.join("stick/t"));
+        let installers = paths::installers_dir();
+        let host = Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let new = |size_mib, offline| Spec {
+            dir: Some(dir.clone()),
+            profile: Some(Profile::Q35X86_64),
+            disk: Some(DiskSource::New { size_mib }),
+            macos: Some(Download {
+                version: "tahoe".into(),
+                offline,
+            }),
+            ..Spec::new("t")
+        };
+        let refused = |spec: Spec| {
+            let e = format!("{:#}", create(spec, host, &mut |_| {}).unwrap_err());
+            assert!(!ran.exists(), "{e}");
+            assert!(!dir.exists(), "{e}");
+            e
+        };
+        let fat = |at: &Path, fs: &str, what: &str, then: &str| {
+            format!(
+                "{} is on a FAT file system ({fs}), which holds no file of 4 GiB or more, and \
+                 {what}: {then}",
+                paths::tilde(at)
+            )
+        };
+        let given = on_file_system(&[(&stick, "vfat")]);
+        assert_eq!(
+            refused(new(4 << 10, false)),
+            fat(&dir, "vfat", "the VM's disk grows to 4 GiB", PUT_ELSEWHERE)
+        );
+        // A copy of a qcow2 image grows to its guest's size.
+        let image = env.root.join("big.qcow2");
+        let mut header = vec![0u8; 32];
+        header[..4].copy_from_slice(b"QFI\xfb");
+        header[24..].copy_from_slice(&(8u64 << 30).to_be_bytes());
+        std::fs::write(&image, header).unwrap();
+        let copy = Spec {
+            dir: Some(dir.clone()),
+            profile: Some(Profile::Q35X86_64),
+            disk: Some(DiskSource::Existing {
+                path: image.clone(),
+                mode: ImportMode::Copy,
+            }),
+            ..Spec::new("t")
+        };
+        assert_eq!(
+            refused(copy),
+            fat(
+                &dir,
+                "vfat",
+                "the copy of big.qcow2 grows to 8 GiB",
+                PUT_ELSEWHERE
+            )
+        );
+        // The same image used in place, on FAT.
+        std::fs::create_dir_all(&stick).unwrap();
+        let held = stick.join("held.qcow2");
+        std::fs::copy(&image, &held).unwrap();
+        let in_place = Spec {
+            dir: Some(dir.clone()),
+            profile: Some(Profile::Q35X86_64),
+            disk: Some(DiskSource::Existing {
+                path: held,
+                mode: ImportMode::InPlace,
+            }),
+            ..Spec::new("t")
+        };
+        assert_eq!(
+            refused(in_place),
+            fat(
+                &stick,
+                "vfat",
+                "the disk held.qcow2 grows to 8 GiB",
+                "move it to another file system"
+            )
+        );
+        // Less than 4 GiB fits: reims-util runs, for the download.
+        assert!(create(new((4 << 10) - 1, false), host, &mut |_| {}).is_err());
+        assert!(ran.exists());
+        std::fs::remove_file(&ran).unwrap();
+        drop(given);
+        let given = on_file_system(&[(&installers, "msdos")]);
+        assert_eq!(
+            refused(new(1 << 10, true)),
+            fat(
+                &installers,
+                "msdos",
+                "an offline installer is 13 to 20 GB",
+                DOWNLOAD_ELSEWHERE
+            )
+        );
+        // An online installer, about 1 GB, is downloaded there.
+        assert!(create(new(1 << 10, false), host, &mut |_| {}).is_err());
+        assert!(ran.exists());
+        std::fs::remove_file(&ran).unwrap();
+        drop(given);
+        let _given = on_file_system(&[(&stick, "exfat"), (&installers, "exfat")]);
+        assert!(create(new(128 << 10, true), host, &mut |_| {}).is_err());
+        assert!(ran.exists());
+    }
+
+    /// A start refuses a VM whose qcow2 disk is on FAT, used in place or moved there, where it
+    /// grows past what FAT holds in a file; one that grows to less goes on to the start's next
+    /// check.
+    #[test]
+    fn a_start_refuses_a_qcow2_disk_on_fat_that_grows_past_it() {
+        use crate::host::{Arch, Os};
+        let env = crate::testenv::Env::new("start-fat");
+        let dir = env.root.join("stick/t");
+        std::fs::create_dir_all(&dir).unwrap();
+        let qcow2 = |guest: u64| {
+            let mut header = vec![0u8; 32];
+            header[..4].copy_from_slice(b"QFI\xfb");
+            header[24..].copy_from_slice(&guest.to_be_bytes());
+            std::fs::write(dir.join("disk.qcow2"), header).unwrap();
+        };
+        let vm = Vm {
+            dir: dir.clone(),
+            config: crate::vm::tests::x86_64_config(),
+        };
+        let host = Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let _given = on_file_system(&[(&env.root.join("stick"), "msdos")]);
+        qcow2(8 << 30);
+        let e = format!("{:#}", crate::runtime::preflight(&vm, host).unwrap_err());
+        assert_eq!(
+            e,
+            format!(
+                "{} is on a FAT file system (msdos), which holds no file of 4 GiB or more, and the \
+                 disk disk.qcow2 grows to 8 GiB: move it to another file system",
+                paths::tilde(&dir)
+            )
+        );
+        qcow2((4 << 30) - (1 << 20));
+        let e = format!("{:#}", crate::runtime::preflight(&vm, host).unwrap_err());
+        assert!(e.starts_with("the OpenCore image"), "{e}");
+    }
+
+    /// A stand-in for QEMU's qemu-img, beside the QEMU it names ([`fake_qemu_img`]).
+    #[cfg(unix)]
+    struct FakeImg {
+        img: PathBuf,
+        /// What `info` answers; where it isn't there, `info` fails.
+        info: PathBuf,
+        /// The bytes `measure` answers a qcow2 copy takes; where it isn't there, `measure` fails.
+        measure: PathBuf,
+        /// Where it is there, `convert` says 0% and waits a minute.
+        hold: PathBuf,
+        /// Each call's arguments, a line each, added to.
+        asked: PathBuf,
+    }
+
+    /// Puts a stand-in qemu-img beside the QEMU reims-ctl runs ([`FakeImg`]). Its `convert`
+    /// writes a qcow2 image's magic to its last argument, and says 0%, 50% and 100% as
+    /// `qemu-img convert -p` does.
+    #[cfg(unix)]
+    fn fake_qemu_img(env: &crate::testenv::Env) -> FakeImg {
+        let bin = env.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let q = FakeImg {
+            img: bin.join("qemu-img"),
+            info: env.root.join("info"),
+            measure: env.root.join("measure"),
+            hold: env.root.join("hold"),
+            asked: env.root.join("asked"),
+        };
+        let script = r#"#!/bin/sh
+printf '%s\n' "$@" >> 'ASKED'
+case "$1" in
+info) [ -f 'INFO' ] && cat 'INFO' ;;
+measure) [ -f 'MEASURE' ] && printf '{"required": %s}\n' "$(cat 'MEASURE')" ;;
+convert)
+  eval "dst=\${$#}"
+  printf 'QFI\373' > "$dst"
+  printf '    (0.00/100%%)\r'
+  [ -f 'HOLD' ] && exec sleep 60
+  printf '    (50.00/100%%)\r    (100.00/100%%)\r\n' ;;
+*) exit 1 ;;
+esac
+"#
+        .replace("ASKED", &q.asked.display().to_string())
+        .replace("INFO", &q.info.display().to_string())
+        .replace("MEASURE", &q.measure.display().to_string())
+        .replace("HOLD", &q.hold.display().to_string());
+        crate::testenv::program(&q.img, &script);
+        env.set("REIMS_CTL_QEMU", bin.join("qemu-system-x86_64"));
+        q
+    }
+
+    /// What `qemu-img info` says of an image of `format` whose guest's disk is 1 GiB.
+    #[cfg(unix)]
+    fn info(format: &str) -> String {
+        format!(r#"{{"format": "{format}", "virtual-size": 1073741824}}"#)
+    }
+
+    /// The calls of the stand-in qemu-img since its `asked` was last removed, a line an argument.
+    #[cfg(unix)]
+    fn asked(q: &FakeImg) -> Vec<String> {
+        let asked = std::fs::read_to_string(&q.asked).unwrap_or_default();
+        asked.lines().map(str::to_owned).collect()
+    }
+
+    /// An OpenCore image to give a create, with the OVMF beside it, so that it runs no
+    /// reims-util.
+    #[cfg(unix)]
+    fn given_opencore(env: &crate::testenv::Env) -> PathBuf {
+        use crate::opencore::tests::{image, plist, qcow2};
+        let given = env.root.join("given");
+        std::fs::create_dir_all(&given).unwrap();
+        let oc = given.join("oc.qcow2");
+        std::fs::write(&oc, qcow2(&image(plist("").as_bytes()))).unwrap();
+        std::fs::write(given.join("OVMF_CODE.fd"), b"code").unwrap();
+        std::fs::write(given.join("OVMF_VARS.fd"), b"vars").unwrap();
+        oc
+    }
+
+    /// What a disk QEMU reads as neither qcow2 nor raw is refused with at a start, then `then`.
+    #[cfg(unix)]
+    fn foreign(disk: &Path, format: &str, img: &Path, then: &str) -> String {
+        format!(
+            "{} is a {format} image: a VM's disk is qcow2 or raw, and the guest would see this \
+             file's bytes as its disk, not the disk in it, and could overwrite it. Convert it, \
+             `{} convert -O qcow2 {} <new>.qcow2`, and {then}",
+            paths::tilde(disk),
+            crate::qemu::quote(&img.to_string_lossy()),
+            crate::qemu::quote(&disk.to_string_lossy())
+        )
+    }
+
+    /// A Linux host on x86-64.
+    #[cfg(unix)]
+    fn linux_x86_64() -> Host {
+        use crate::host::{Arch, Os};
+        Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        }
+    }
+
+    /// The spec of an x86-64 VM `name`, in `dir`, of the existing `disk` used by `mode`.
+    #[cfg(unix)]
+    fn existing(name: &str, dir: &Path, disk: &Path, mode: ImportMode) -> Spec {
+        Spec {
+            dir: Some(dir.to_path_buf()),
+            profile: Some(Profile::Q35X86_64),
+            disk: Some(DiskSource::Existing {
+                path: disk.to_path_buf(),
+                mode,
+            }),
+            ..Spec::new(name)
+        }
+    }
+
+    /// A create converts a disk QEMU's probe reads as neither qcow2 nor raw to qcow2 in the VM's
+    /// directory, read as the format the probe named, whether it is to be copied or used in
+    /// place, and the VM runs on the converted copy: QEMU would give the guest the image's own
+    /// bytes as its disk. It says how much the copy takes, then how far it is; used in place, it
+    /// says first that the original stays as it is. The original is only read.
+    #[cfg(unix)]
+    #[test]
+    fn a_create_converts_a_disk_qemu_reads_as_neither_qcow2_nor_raw() {
+        let env = crate::testenv::Env::new("create-convert");
+        let q = fake_qemu_img(&env);
+        let disk = env.root.join("old.vdi");
+        let bytes = b"<<< Oracle VM VirtualBox Disk Image >>>\n";
+        std::fs::write(&disk, bytes).unwrap();
+        std::fs::write(&q.info, info("vdi")).unwrap();
+        std::fs::write(&q.measure, "3000000").unwrap();
+        let oc = given_opencore(&env);
+        let path = disk.display().to_string();
+        for (name, mode) in [("c", ImportMode::Copy), ("p", ImportMode::InPlace)] {
+            let _ = std::fs::remove_file(&q.asked);
+            let dir = env.root.join("vms").join(name);
+            let spec = Spec {
+                opencore: Some(oc.clone()),
+                ..existing(name, &dir, &disk, mode)
+            };
+            let mut said = Vec::new();
+            let vm = create(spec, linux_x86_64(), &mut |s| said.push(s.to_string())).unwrap();
+            assert_eq!(vm.config.disk, PathBuf::from("disk.qcow2"), "{mode:?}");
+            assert_eq!(vm.config.disk_format, ImageFormat::Qcow2, "{mode:?}");
+            assert_eq!(std::fs::read(dir.join("disk.qcow2")).unwrap(), b"QFI\xfb");
+            assert!(!dir.join("disk.qcow2.part").exists(), "{mode:?}");
+            assert_eq!(std::fs::read(&disk).unwrap(), bytes, "{mode:?}");
+            let part = dir.join("disk.qcow2.part").display().to_string();
+            let (path, part) = (path.as_str(), part.as_str());
+            let calls: [&[&str]; 3] = [
+                &["info", "--output=json", "-U", path],
+                &["measure", "--output=json", "-U", "-O", "qcow2", path],
+                &["convert", "-p", "-f", "vdi", "-O", "qcow2", path, part],
+            ];
+            assert_eq!(asked(&q), calls.concat(), "{mode:?}");
+            let mut want = vec![
+                "converting old.vdi, a vdi image, to qcow2 in the VM's directory: 3 MB to write",
+            ];
+            if mode == ImportMode::InPlace {
+                want.insert(
+                    0,
+                    "old.vdi is a vdi image, which no VM runs on in place: it is converted into \
+                     the VM's directory, the original stays as it is, and the VM runs on the copy",
+                );
+            }
+            let lines: Vec<&str> = said
+                .iter()
+                .map(String::as_str)
+                .filter(|s| s.contains("old.vdi"))
+                .collect();
+            let (first, told) = lines.split_at(want.len().min(lines.len()));
+            assert_eq!(first, want, "{mode:?}");
+            // Each whole percent at most once a second, but for the first and the last.
+            let doing = "converting old.vdi to qcow2: ";
+            assert_eq!(
+                told.first(),
+                Some(&"converting old.vdi to qcow2: 0% of 3 MB")
+            );
+            assert_eq!(
+                told.last(),
+                Some(&"converting old.vdi to qcow2: 100% of 3 MB")
+            );
+            assert!(told.iter().all(|l| l.starts_with(doing)), "{told:?}");
+        }
+    }
+
+    /// A create goes on without a conversion where QEMU's probe reads the disk as qcow2 or raw,
+    /// and where qemu-img doesn't open it, as its magic reads: here to reims-util, which makes
+    /// the OpenCore image after the disk's copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_qcow2_raw_or_unopened_disk_is_not_converted() {
+        let env = crate::testenv::Env::new("create-no-convert");
+        let q = fake_qemu_img(&env);
+        let ran = env.root.join("ran");
+        let script = format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran.display());
+        let util = crate::testenv::program(&env.root.join("reims-util"), &script);
+        env.set("REIMS_CTL_UTIL", &util);
+        let disk = env.root.join("disk.img");
+        std::fs::write(&disk, b"a disk").unwrap();
+        let dir = env.root.join("vms/t");
+        let path = disk.display().to_string();
+        for format in ["qcow2", "raw", "unopened"] {
+            if format == "unopened" {
+                std::fs::remove_file(&q.info).unwrap();
+            } else {
+                std::fs::write(&q.info, info(format)).unwrap();
+            }
+            for mode in [ImportMode::Copy, ImportMode::InPlace] {
+                let _ = std::fs::remove_file(&q.asked);
+                let spec = existing("t", &dir, &disk, mode);
+                let e = create(spec, linux_x86_64(), &mut |_| {}).unwrap_err();
+                assert!(ran.exists(), "{format}, {mode:?}: {e:#}");
+                std::fs::remove_file(&ran).unwrap();
+                assert_eq!(asked(&q), ["info", "--output=json", "-U", path.as_str()]);
+            }
+        }
+    }
+
+    /// A create refuses a disk QEMU's probe reads as neither qcow2 nor raw whose conversion
+    /// would not be the same disk, saying why, before anything runs or is made: one encrypted,
+    /// whose key reims-ctl doesn't take, one over a backing file, which the conversion would
+    /// flatten into it, and one holding snapshots, which it would drop. It refuses one whose
+    /// qcow2 copy takes more than the VM's file system has free, as `qemu-img measure` reads it.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_whose_conversion_would_not_be_the_same_disk_is_refused() {
+        let env = crate::testenv::Env::new("create-convert-refused");
+        let q = fake_qemu_img(&env);
+        let disk = env.root.join("old.vmdk");
+        std::fs::write(&disk, b"KDMV").unwrap();
+        let dir = env.root.join("vms/t");
+        let oc = given_opencore(&env);
+        let create_from = |mode| {
+            let _ = std::fs::remove_file(&q.asked);
+            let spec = Spec {
+                opencore: Some(oc.clone()),
+                ..existing("t", &dir, &disk, mode)
+            };
+            let e = format!(
+                "{:#}",
+                create(spec, linux_x86_64(), &mut |_| {}).unwrap_err()
+            );
+            assert!(!dir.exists(), "{e}");
+            let asked = asked(&q);
+            assert!(!asked.iter().any(|a| a == "convert"), "{e}: {asked:?}");
+            e
+        };
+        let what = format!("{} is a vmdk image", paths::tilde(&disk));
+        let yourself = format!(
+            "`{} convert -O qcow2 {} <new>.qcow2`",
+            crate::qemu::quote(&q.img.to_string_lossy()),
+            crate::qemu::quote(&disk.to_string_lossy())
+        );
+        let cases = [
+            (
+                r#""encrypted": true"#,
+                format!(
+                    "{what}, encrypted, which reims-ctl doesn't convert: it takes no image's \
+                     key. Give a decrypted copy of it"
+                ),
+            ),
+            (
+                r#""backing-filename": "base.vmdk""#,
+                format!(
+                    "{what} over a backing file (base.vmdk), which reims-ctl doesn't convert: \
+                     the conversion would flatten the two into one disk. To use that disk, \
+                     flatten it yourself, {yourself}, and give the copy"
+                ),
+            ),
+            (
+                r#""snapshots": [{"id": "1", "name": "a"}, {"id": "2", "name": "b"}]"#,
+                format!(
+                    "{what} holding 2 snapshots, which reims-ctl doesn't convert: the \
+                     conversion keeps the disk as it is now and drops them. To use one state, \
+                     convert it yourself, {yourself} (with -l <snapshot> for a snapshot's), and \
+                     give the copy"
+                ),
+            ),
+        ];
+        std::fs::write(&q.measure, "3000000").unwrap();
+        for (field, want) in cases {
+            let said = format!(r#"{{"format": "vmdk", "virtual-size": 1073741824, {field}}}"#);
+            std::fs::write(&q.info, said).unwrap();
+            for mode in [ImportMode::Copy, ImportMode::InPlace] {
+                assert_eq!(create_from(mode), want, "{mode:?}");
+            }
+        }
+        // More than any file system has free.
+        std::fs::write(&q.info, info("vmdk")).unwrap();
+        std::fs::write(&q.measure, (1u64 << 62).to_string()).unwrap();
+        let room = format!(
+            "not enough space to convert old.vmdk: its qcow2 copy takes {}, and {} has ",
+            reims_util::size(1 << 62),
+            paths::tilde(&dir)
+        );
+        for mode in [ImportMode::Copy, ImportMode::InPlace] {
+            let e = create_from(mode);
+            assert!(
+                e.starts_with(&room) && e.ends_with(" free"),
+                "{mode:?}: {e}"
+            );
+        }
+    }
+
+    /// A disk's conversion stops where the create's cancel is set, as at Ctrl-C or as the
+    /// interface quits: qemu-img is stopped, the create removes what it made, the converted
+    /// copy's part among it, and says the VM was not made. The original is only read.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_s_conversion_stops_at_cancel_and_leaves_nothing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let env = crate::testenv::Env::new("create-convert-cancel");
+        let q = fake_qemu_img(&env);
+        let disk = env.root.join("old.vdi");
+        std::fs::write(&disk, b"a VDI").unwrap();
+        std::fs::write(&q.info, info("vdi")).unwrap();
+        std::fs::write(&q.hold, b"").unwrap();
+        let dir = env.root.join("vms/t");
+        let spec = Spec {
+            opencore: Some(given_opencore(&env)),
+            ..existing("t", &dir, &disk, ImportMode::Copy)
+        };
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let e = create_with(
+            spec,
+            linux_x86_64(),
+            &mut |s| {
+                if s.starts_with("converting old.vdi to qcow2: 0%") {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            },
+            &restore::Pipeline,
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            "the disk's conversion was stopped, and t was not made"
+        );
+        // The stand-in waits a minute where it isn't stopped.
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(!dir.exists());
+        assert!(Registry::load().unwrap().find("t").is_none());
+        assert_eq!(restore::running(), 0);
+        assert_eq!(std::fs::read(&disk).unwrap(), b"a VDI");
+    }
+
+    /// A start refuses a VM whose disk QEMU's probe reads as neither qcow2 nor raw, as a VM made
+    /// before a create checked that, or edited by hand, can have, saying how to convert it; a
+    /// qcow2 one goes on to the start's next check.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_refuses_a_disk_qemu_reads_as_neither_qcow2_nor_raw() {
+        let env = crate::testenv::Env::new("start-format");
+        let q = fake_qemu_img(&env);
+        let dir = env.root.join("vms/t");
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk = dir.join("disk.qcow2");
+        std::fs::write(&disk, b"KDMV").unwrap();
+        let vm = Vm {
+            dir: dir.clone(),
+            config: crate::vm::tests::x86_64_config(),
+        };
+        let host = linux_x86_64();
+        std::fs::write(&q.info, info("vmdk")).unwrap();
+        let e = format!("{:#}", crate::runtime::preflight(&vm, host).unwrap_err());
+        assert_eq!(e, foreign(&disk, "vmdk", &q.img, MAKE_A_VM_OF_THE_COPY));
+        std::fs::write(&q.info, info("qcow2")).unwrap();
+        let e = format!("{:#}", crate::runtime::preflight(&vm, host).unwrap_err());
+        assert!(e.starts_with("the OpenCore image"), "{e}");
+    }
+
+    /// Whether a disk given to copy is a VM's, whose copy is then a Mac of its own, is refused
+    /// where the list of VMs can't be read, naming its error, as the guards over a VM's files
+    /// are: it may name that VM. A list that isn't there names none.
+    #[test]
+    fn whether_a_disk_is_a_vm_s_is_refused_where_the_list_of_vms_can_t_be_read() {
+        let env = crate::testenv::Env::new("disk-of-unread-list");
+        let disk = env.root.join("disk.qcow2");
+        std::fs::write(&disk, b"a disk").unwrap();
+        let list = paths::registry_file();
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        std::fs::write(&list, b"[[vm]\n").unwrap();
+        let e = format!("{:#}", vm_with_disk(&disk).unwrap_err());
+        let said = format!(
+            "can't tell whether {} is a VM's disk: the list of VMs can't be read (parse {}",
+            paths::tilde(&std::fs::canonicalize(&disk).unwrap()),
+            list.display()
+        );
+        assert!(e.starts_with(&said), "{e}");
+        std::fs::remove_file(&list).unwrap();
+        assert_eq!(vm_with_disk(&disk).unwrap(), None);
+    }
 
     /// A MAC QEMU would refuse stops a create before it makes anything.
     /// A storage directory that still says `<name>`, the form's placeholder typed in, stops a
@@ -1160,6 +2613,11 @@ mod tests {
         assert!(!given.iter().any(|a| a == "--no-ovmf"), "{given:?}");
         assert_eq!(vm.config.network.mac, "52:54:00:01:02:03");
         assert!(!said.contains("Setup Assistant"), "{said}");
+        // The Mac kept is named, with the macOS releases it runs, which the disk's must be.
+        assert!(
+            said.contains("an iMac20,1, which runs macOS 10.15.6 to 26"),
+            "{said}"
+        );
         let q = vm.config.q35.as_ref().unwrap();
         assert_eq!(q.opencore, Path::new("opencore.qcow2"));
         assert!(vm.dir.join("opencore.qcow2").is_file());
@@ -1191,6 +2649,41 @@ mod tests {
         let (_, given, said) = create_in("same", kepts, ImportMode::InPlace, None);
         assert_eq!(value(&given, "--serial").as_deref(), Some("C02D40VEPN5T"));
         assert!(!said.contains("Setup Assistant"), "{said}");
+    }
+
+    /// A create given an OpenCore image copies it, and names the Mac it presents with the macOS
+    /// releases that Mac runs, which the disk's must be: the image, not the disk's macOS, chose
+    /// it.
+    #[test]
+    fn a_given_image_is_named_with_the_macos_its_mac_runs() {
+        use crate::host::{Arch, Os};
+        use crate::opencore::tests::{image, plist, qcow2};
+        let env = crate::testenv::Env::new("create-given-image");
+        let given = env.root.join("given");
+        std::fs::create_dir_all(&given).unwrap();
+        let oc = given.join("oc.qcow2");
+        std::fs::write(&oc, qcow2(&image(plist("").as_bytes()))).unwrap();
+        std::fs::write(given.join("OVMF_CODE.fd"), b"code").unwrap();
+        std::fs::write(given.join("OVMF_VARS.fd"), b"vars").unwrap();
+        std::fs::write(env.root.join("disk.img"), b"a disk").unwrap();
+        let mut spec = Spec::new("t");
+        spec.dir = Some(env.root.join("vms").join("t"));
+        spec.disk = Some(DiskSource::Existing {
+            path: env.root.join("disk.img"),
+            mode: ImportMode::Copy,
+        });
+        spec.opencore = Some(oc);
+        let host = Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let mut said = Vec::new();
+        create(spec, host, &mut |s| said.push(s.to_string())).unwrap();
+        let said = said.join("\n");
+        assert!(
+            said.contains("an iMac20,1, which runs macOS 10.15.6 to 26"),
+            "{said}"
+        );
     }
 
     #[test]
@@ -1264,16 +2757,184 @@ mod tests {
         assert!(Registry::load().unwrap().find("a").is_none());
     }
 
-    /// Of two creates into one directory, the one that takes it second finds it taken.
+    /// Of two creates into one directory, the one that takes it second finds it taken while the
+    /// first runs, and leaves its files be; once the first has ended before its finish, what it
+    /// left is emptied and taken. A directory holding files and no marker is never taken.
     #[test]
     fn a_directory_is_claimed_once() {
+        // A claim reads the registry: the test's own, not the user's.
+        let _env = crate::testenv::Env::new("claim");
         let d = std::env::temp_dir().join(format!("reims-ctl-claim-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        assert!(claim(&d).unwrap());
-        assert!(claim(&d).is_err());
+        let first = claim(&d, &mut |_| {}).unwrap();
+        assert!(first.made);
+        std::fs::write(d.join("disk.qcow2"), b"made").unwrap();
+        assert!(check_free(&d).is_err());
+        let e = format!("{:#}", claim(&d, &mut |_| {}).unwrap_err());
+        assert!(e.contains("is not empty"), "{e}");
+        assert_eq!(std::fs::read(d.join("disk.qcow2")).unwrap(), b"made");
+        // The first create is interrupted: its claim ends with no finish. No list of VMs exists
+        // yet, as on a host's first create: it names no VM, and the leftover is taken.
+        drop(first);
+        assert!(!paths::registry_file().exists());
+        assert!(check_free(&d).is_ok());
+        let mut said = Vec::new();
+        let second = claim(&d, &mut |p| said.push(p.to_string())).unwrap();
+        assert!(!second.made);
+        assert!(!d.join("disk.qcow2").exists());
+        assert!(d.join(CREATING).exists());
+        let removing = "removing what an interrupted create left in";
+        assert!(said.iter().any(|p| p.starts_with(removing)), "{said:?}");
+        drop(second);
         std::fs::remove_file(d.join(CREATING)).unwrap();
-        assert!(!claim(&d).unwrap());
+        std::fs::write(d.join("theirs"), b"").unwrap();
+        assert!(check_free(&d).is_err());
+        assert!(claim(&d, &mut |_| {}).is_err());
+        assert!(d.join("theirs").exists());
+        std::fs::remove_file(d.join("theirs")).unwrap();
+        assert!(!claim(&d, &mut |_| {}).unwrap().made);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A directory that holds a VM is never taken for what an interrupted create left, whatever
+    /// marker a create left beside it: one that finished but failed to remove its marker, or a
+    /// VM put there afterwards. A create into it is refused, naming the marker, and the VM's
+    /// files stay as they were.
+    #[test]
+    fn a_made_vm_beside_a_left_marker_is_never_taken() {
+        let env = crate::testenv::Env::new("claim-vm");
+        let d = env.root.join("vm");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(CREATING), b"").unwrap();
+        std::fs::write(d.join(CONFIG_FILE), b"name = \"made\"\n").unwrap();
+        let disk: Vec<u8> = (0..=255).cycle().take(1 << 16).collect();
+        std::fs::write(d.join("disk.qcow2"), &disk).unwrap();
+        let refused = |e: anyhow::Error| {
+            let e = format!("{e:#}");
+            assert!(
+                e.contains("it holds a VM, its vm.toml") && e.contains(CREATING),
+                "{e}"
+            );
+        };
+        refused(check_free(&d).unwrap_err());
+        refused(claim(&d, &mut |_| {}).unwrap_err());
+        assert_eq!(std::fs::read(d.join("disk.qcow2")).unwrap(), disk);
+        assert!(d.join(CONFIG_FILE).exists() && d.join(CREATING).exists());
+    }
+
+    /// As [`a_made_vm_beside_a_left_marker_is_never_taken`], for a directory the registry names
+    /// with no vm.toml in it.
+    #[test]
+    fn a_directory_the_registry_names_is_never_taken() {
+        let env = crate::testenv::Env::new("claim-registered");
+        let d = env.root.join("vm");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(CREATING), b"").unwrap();
+        std::fs::write(d.join("disk.qcow2"), b"made").unwrap();
+        let mut reg = Registry::load().unwrap();
+        reg.add("made", &d).unwrap();
+        reg.save().unwrap();
+        assert!(check_free(&d).is_err());
+        let e = format!("{:#}", claim(&d, &mut |_| {}).unwrap_err());
+        assert!(e.contains("it holds the VM made"), "{e}");
+        assert_eq!(std::fs::read(d.join("disk.qcow2")).unwrap(), b"made");
+    }
+
+    /// As [`a_made_vm_beside_a_left_marker_is_never_taken`], where the list of VMs can't be read
+    /// to say whether it names the directory: refused, naming the read's error.
+    #[test]
+    fn a_leftover_is_not_taken_where_the_list_of_vms_can_t_be_read() {
+        let env = crate::testenv::Env::new("claim-unread");
+        let d = env.root.join("vm");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(CREATING), b"").unwrap();
+        std::fs::write(d.join("disk.qcow2"), b"made").unwrap();
+        let list = paths::registry_file();
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        std::fs::write(&list, b"[[vm]\n").unwrap();
+        let e = format!("{:#}", check_free(&d).unwrap_err());
+        assert!(e.contains("the list of VMs can't be read"), "{e}");
+        assert!(e.contains(&format!("parse {}", list.display())), "{e}");
+        assert!(claim(&d, &mut |_| {}).is_err());
+        assert_eq!(std::fs::read(d.join("disk.qcow2")).unwrap(), b"made");
+    }
+
+    /// A claim's lock outlives the claim while a child forked meanwhile holds the marker open,
+    /// until the child execs (flock's lock is the open file's, which the fork shares): the next
+    /// create waits for it, and takes what the ended create left. A clone of the marker's
+    /// descriptor, let go 100 ms after the claim ends, stands in for the child.
+    #[test]
+    fn a_lock_a_forked_child_holds_on_is_waited_out() {
+        let _env = crate::testenv::Env::new("claim-held");
+        let d = std::env::temp_dir().join(format!("reims-ctl-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let first = claim(&d, &mut |_| {}).unwrap();
+        std::fs::write(d.join("disk.qcow2"), b"made").unwrap();
+        let child = first._marker.try_clone().unwrap();
+        drop(first);
+        let exec = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(child);
+        });
+        assert!(check_free(&d).is_ok());
+        let second = claim(&d, &mut |_| {}).unwrap();
+        assert!(!d.join("disk.qcow2").exists());
+        exec.join().unwrap();
+        drop(second);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A create ended after it took its directory (Ctrl-C, the interface's quit) leaves it
+    /// marked. The next create of the VM is not refused for it: it carries on the download,
+    /// whose part is in the installers' directory, and removes what the first one left.
+    #[test]
+    fn an_interrupted_create_s_leftover_costs_the_next_neither_its_name_nor_its_download() {
+        use crate::host::{Arch, Os};
+        let env = crate::testenv::Env::new("create-leftover");
+        let dir = default_dir("t");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(CREATING), b"").unwrap();
+        std::fs::write(dir.join("disk.qcow2"), b"left").unwrap();
+        std::fs::write(dir.join("installer.img.part"), b"left").unwrap();
+        // The part of its download, where reims-util keeps it, and reims-util's download, which
+        // carries on from it.
+        let installers = paths::installers_dir();
+        std::fs::create_dir_all(&installers).unwrap();
+        let part = installers.join("InstallAssistant.pkg.part");
+        std::fs::write(&part, b"half").unwrap();
+        let carried = env.root.join("carried");
+        let done = r#"{"event":"done","result":{"title":"macOS Tahoe 26","image":"/x.dmg"}}"#;
+        let script = format!(
+            "#!/bin/sh\ntest -f '{part}' && touch '{carried}'\necho '{done}'\n",
+            part = part.display(),
+            carried = carried.display()
+        );
+        let util = crate::testenv::program(&env.root.join("reims-util"), &script);
+        env.set("REIMS_CTL_UTIL", &util);
+        // No QEMU, so the create fails at its disk, after it took the directory.
+        let qemu = env.root.join("none").join("qemu-system-x86_64");
+        env.set("REIMS_CTL_QEMU", &qemu);
+        let mut spec = Spec::new("t");
+        spec.profile = Some(Profile::Q35X86_64);
+        spec.disk = Some(DiskSource::New { size_mib: 1024 });
+        spec.macos = Some(Download {
+            version: "tahoe".into(),
+            offline: false,
+        });
+        let host = Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let mut said = Vec::new();
+        let r = create(spec, host, &mut |p| said.push(p.to_string()));
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("is missing"), "{e}");
+        assert!(carried.exists(), "{said:?}");
+        assert_eq!(std::fs::read(&part).unwrap(), b"half");
+        let removing = "removing what an interrupted create left in";
+        assert!(said.iter().any(|p| p.starts_with(removing)), "{said:?}");
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        assert!(Registry::load().unwrap().find("t").is_none());
     }
 
     /// What a test's restore does: write files into the VM's directory, then succeed with an
@@ -1284,9 +2945,12 @@ mod tests {
         WaitsForCancel,
         /// Its download waits for the cancel.
         StopsDownloading,
+        /// Its IPSW is 15 GiB, which it neither downloads nor restores.
+        Large,
     }
 
-    /// An IPSW path is taken as it is; `latest` is a download, of an IPSW of 1 MiB.
+    /// An IPSW path is taken as it is; `latest` is a download, of an IPSW of 1 MiB, or of
+    /// 15 GiB for [`Fake::Large`].
     impl crate::ipsw::Source for Fake {
         fn find(&self, want: &str) -> Result<crate::ipsw::Found> {
             if crate::ipsw::is_path(want) {
@@ -1301,7 +2965,11 @@ mod tests {
                         .into(),
                     sha1: None,
                 },
-                total: 1 << 20,
+                total: if let Fake::Large = self {
+                    15 << 30
+                } else {
+                    1 << 20
+                },
                 have: 0,
             })
         }
@@ -1312,6 +2980,7 @@ mod tests {
             progress: &mut dyn FnMut(&str),
             cancel: &std::sync::atomic::AtomicBool,
         ) -> Result<PathBuf> {
+            assert!(!matches!(self, Fake::Large), "a 15 GiB IPSW downloaded");
             progress("Downloading macOS 27.2.1 (26B131): 0%");
             if let Fake::StopsDownloading = self {
                 while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1363,6 +3032,7 @@ mod tests {
                             .context(format!("the restore failed: its log is {}", log.display())),
                     )
                 }
+                Fake::Large => panic!("a 15 GiB IPSW restored"),
                 Fake::WaitsForCancel | Fake::StopsDownloading => {
                     while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
                         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1395,6 +3065,60 @@ mod tests {
         }
     }
 
+    /// An arm64 create refuses a VM's directory on FAT, which holds no file of 4 GiB or more,
+    /// for its disk, and an IPSW's download into an installers directory on FAT, before the IPSW
+    /// is downloaded or restored: neither said a step, and the VM's directory is not there.
+    #[test]
+    fn an_arm64_create_refuses_what_fat_can_t_hold_before_its_download() {
+        let env = crate::testenv::Env::new("create-arm64-fat");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let spec = Spec {
+            ipsw: Some("latest".into()),
+            ..arm64_spec(&env)
+        };
+        let dir = env.root.join("vms/t");
+        let installers = crate::ipsw::dir();
+        let mut steps = Vec::new();
+        let given = on_file_system(&[(&env.root.join("vms"), "msdos")]);
+        let e = create_with(
+            spec.clone(),
+            arm64(),
+            &mut |p| steps.push(p.to_string()),
+            &Fake::Large,
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            format!(
+                "{} is on a FAT file system (msdos), which holds no file of 4 GiB or more, and the \
+                 VM's disk is 64 GiB: put the VM on another file system (--dir)",
+                paths::tilde(&dir)
+            )
+        );
+        drop(given);
+        let _given = on_file_system(&[(&installers, "vfat")]);
+        let e = create_with(
+            spec,
+            arm64(),
+            &mut |p| steps.push(p.to_string()),
+            &Fake::Large,
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            format!(
+                "{} is on a FAT file system (vfat), which holds no file of 4 GiB or more, and the \
+                 IPSW of macOS 27.2.1 (26B131) is 15 GiB: move it to another file system for the \
+                 download",
+                paths::tilde(&installers)
+            )
+        );
+        assert_eq!(steps, Vec::<String>::new());
+        assert!(!dir.exists());
+    }
+
     /// The create names the one step left: the VM's first boot, then reims-restore's finish.
     #[test]
     fn an_arm64_create_names_the_step_left() {
@@ -1412,7 +3136,7 @@ mod tests {
         let dir = paths::tilde(&env.root.join("vms/t"));
         let left: Vec<&String> = steps
             .iter()
-            .filter(|s| s.starts_with("one step is left"))
+            .filter(|s| s.starts_with("the VM's first boot is left"))
             .collect();
         assert_eq!(left.len(), 1, "{steps:?}");
         assert!(
@@ -1425,7 +3149,9 @@ mod tests {
             .position(|s| s == "restored macOS 27.2.1 (26B131)");
         assert_eq!(
             at.map(|i| i + 1),
-            steps.iter().position(|s| s.starts_with("one step is left"))
+            steps
+                .iter()
+                .position(|s| s.starts_with("the VM's first boot is left"))
         );
         assert!(Registry::load().unwrap().open("t").is_ok());
     }
@@ -1474,10 +3200,10 @@ mod tests {
         crate::runtime::preflight(&saved, mac).unwrap();
     }
 
-    /// On Linux on x86-64, whose default is an x86-64 VM, an IPSW makes an arm64 one, which
-    /// runs there on TCG.
+    /// On Linux and Windows on x86-64, whose default is an x86-64 VM, an IPSW makes an arm64 one,
+    /// which runs there on TCG.
     #[test]
-    fn an_ipsw_makes_an_arm64_vm_on_x86_64_linux() {
+    fn an_ipsw_makes_an_arm64_vm_on_x86_64_linux_and_windows() {
         let env = crate::testenv::Env::new("create-arm64-x86");
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let linux = Host {
@@ -1500,8 +3226,8 @@ mod tests {
         let mut spec = arm64_spec(&env);
         spec.name = "w".into();
         spec.dir = Some(env.root.join("vms/w"));
-        let e = create_with(spec, windows, &mut |_| {}, &Fake::Succeeds, &cancel).unwrap_err();
-        assert_eq!(e.to_string(), crate::host::UNSUPPORTED);
+        let vm = create_with(spec, windows, &mut |_| {}, &Fake::Succeeds, &cancel).unwrap();
+        assert_eq!(vm.config.profile, Profile::VmappleArm64);
     }
 
     /// A failed or stopped restore leaves no VM: its directory goes, with what the restore wrote,
@@ -1670,7 +3396,7 @@ mod tests {
             ..arm64_spec(&env)
         });
         assert!(e.contains("not an existing one"), "{e}");
-        // An IPSW makes no x86-64 VM, and a Windows host runs no arm64 one.
+        // An IPSW makes no x86-64 VM, and an Intel Mac runs no arm64 one.
         let x86 = Host {
             os: crate::host::Os::Linux,
             arch: crate::host::Arch::X86_64,
@@ -1683,13 +3409,19 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.starts_with("an IPSW makes an arm64 VM"), "{e}");
-        let win = Host {
-            os: crate::host::Os::Windows,
+        let intel_mac = Host {
+            os: crate::host::Os::Mac,
             arch: crate::host::Arch::X86_64,
         };
-        let e = create_with(arm64_spec(&env), win, &mut |_| {}, &Fake::Succeeds, &cancel)
-            .unwrap_err()
-            .to_string();
+        let e = create_with(
+            arm64_spec(&env),
+            intel_mac,
+            &mut |_| {},
+            &Fake::Succeeds,
+            &cancel,
+        )
+        .unwrap_err()
+        .to_string();
         assert_eq!(e, crate::host::UNSUPPORTED);
         assert!(!dir.exists());
     }

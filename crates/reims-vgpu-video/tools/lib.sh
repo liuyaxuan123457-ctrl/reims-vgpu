@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# What the VA-API checks share. Each sources it after `set -euo pipefail`:
+# What the decoder checks share. Each sources it after `set -euo pipefail`:
 #
 #   source "$(dirname "$0")/lib.sh"
 #
@@ -74,6 +74,15 @@ run() {
   echo "FAIL $label: $(tail -n1 "$log")"
   failed=1
   return 1
+}
+
+# refusals LINE...: writes `$out/refused.txt`, the streams of the script
+# the decoder refuses on every host, a LINE each: the Annex B stream's file
+# name, the pictures it decodes before its refusal, and what the refusal
+# says, `|` apart. It lies beside the streams for the tests that decode
+# them (`vaapi::va::d3d11`'s), which a copy of the streams carries with it.
+refusals() {
+  printf '%s\n' "$@" > "$out/refused.txt"
 }
 
 # refused LABEL INPUT PATTERN: PASS where `$tool NODE INPUT` fails with a

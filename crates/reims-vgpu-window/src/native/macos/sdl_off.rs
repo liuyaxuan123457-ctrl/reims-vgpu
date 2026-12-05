@@ -16,14 +16,6 @@ pub(crate) fn takes(_event: &NSEvent, _mtm: MainThreadMarker) -> bool {
     false
 }
 
-/// No SDL window has input to let go.
-pub(crate) fn release_key_input(_mtm: MainThreadMarker) {}
-
-/// No SDL window has the keyboard.
-pub(crate) fn key_input_captured(_mtm: MainThreadMarker) -> bool {
-    false
-}
-
 /// No SDL window is open to ask about.
 pub(crate) fn quit_requested(_mtm: MainThreadMarker) {}
 
@@ -41,6 +33,9 @@ pub(crate) mod windows {
 
     /// No SDL window shows the guest's cursor.
     pub(crate) fn cursor_changed(_id: u64) {}
+
+    /// No SDL window takes the host's pointer.
+    pub(crate) fn pointer_dropped(_id: u64, _at: (u16, u16), _mode: (u16, u16)) {}
 
     /// No SDL window closes.
     pub(crate) fn close(_id: u64) {}

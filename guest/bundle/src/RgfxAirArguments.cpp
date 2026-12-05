@@ -1755,7 +1755,8 @@ bool airType(const Module &m, uint64_t id, unsigned depth, RgfxAirType &out)
 	if (t == "air.struct_type") {
 		const std::string *name = node->ops.size() >= 6 ? mdString(m, node->ops[4]) : nullptr;
 		// A struct of no size has none (`metal::_atomic<float>`, where an argument points to it).
-		static const Module::Md kNoFields;
+		// Never destroyed: a library may be read on any thread while the process exits.
+		static const Module::Md &kNoFields = *new Module::Md();
 		const Module::Md *fields = node->ops.size() < 6         ? nullptr
 		                           : node->ops[5] == UINT64_MAX ? &kNoFields
 		                                                        : mdNode(m, node->ops[5]);
@@ -2018,12 +2019,14 @@ bool nodeKeys(const Module &m, uint64_t id, unsigned depth,
 			if (mdGlobalVariable(m, node->ops[i + 2])) {
 				out.countIsGlobal = true;
 				out.countGlobal = mdAt(m, node->ops[i + 2])->value;
+				out.countGlobalName = globalName(m, out.countGlobal);
 			} else if (!mdInteger(m, node->ops[i + 2], count) || count < 1 || count > INT32_MAX) {
 				return false;
 			}
 			if (mdGlobalVariable(m, node->ops[i + 1])) {
 				out.indexIsGlobal = true;
 				out.indexGlobal = mdAt(m, node->ops[i + 1])->value;
+				out.indexGlobalName = globalName(m, out.indexGlobal);
 			} else if (!mdInteger(m, node->ops[i + 1], index) || index < 0 || index > INT32_MAX) {
 				return false;
 			}
@@ -2666,6 +2669,19 @@ private:
 		case Code::Op::BinOp:
 		case Code::Op::Cmp: {
 			const Val a = operand(0), b = operand(1);
+			// An integer `and` with 0 and an `or` with all ones: that, whatever the other operand
+			// holds (false && x, true || x).
+			if (in.op == Code::Op::BinOp && (in.code == 10 || in.code == 11)) {
+				for (const Val *k : {&a, &b}) {
+					if (k->kind != Val::Const || k->s.isFloat || k->s.width == 0 || k->s.width > 64)
+						continue;
+					const uint64_t ones = k->s.width < 64 ? (1ull << k->s.width) - 1 : ~0ull;
+					if (in.code == 10 && k->s.bits == 0)
+						return integer(k->s.width, 0);
+					if (in.code == 11 && k->s.bits == ones)
+						return integer(k->s.width, ones);
+				}
+			}
 			if (a.kind == Val::Over || b.kind == Val::Over)
 				return over();
 			if (a.kind == Val::Top || b.kind == Val::Top)
@@ -2951,7 +2967,8 @@ private:
 // None (kNoBuiltin) for one of two integers, of vectors or of any other name.
 uint8_t conversionOf(const std::string &name)
 {
-	static const std::string kPrefix = "air.convert.";
+	// Never destroyed: a library may be read on any thread while the process exits.
+	static const std::string &kPrefix = *new std::string("air.convert.");
 	if (name.compare(0, kPrefix.size(), kPrefix) != 0)
 		return RgfxAirCode::kNoBuiltin;
 	std::vector<std::string> parts;
@@ -3253,6 +3270,17 @@ bool rgfxAirConstantGlobals(const RgfxAirEntries &module, const RgfxFunctionCons
 	if (module.code == nullptr)
 		return false;
 	Specialiser s(*module.code, values, count, false, true);
+	s.initialise();
+	constantGlobalsOf(s, out);
+	return true;
+}
+
+bool rgfxAirUnspecialisedGlobals(const RgfxAirEntries &module, std::map<uint64_t, int64_t> &out)
+{
+	out.clear();
+	if (module.code == nullptr)
+		return false;
+	Specialiser s(*module.code, nullptr, 0, true);
 	s.initialise();
 	constantGlobalsOf(s, out);
 	return true;

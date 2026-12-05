@@ -52,7 +52,10 @@
 //!      multiple of, and in whole rows where it writes them so. A picture written into a cache is
 //!      acquired as a decode into it is (`Buffer::external_write_done`, or the cache's surface's
 //!      `SurfaceMemory::external_writes_done`). The run writes the planes' whole even width and
-//!      height within the coded picture, which [`layout`] tells the guest to make room for.
+//!      height within the coded picture, which [`layout`] tells the guest to make room for, and
+//!      where the planes' crop is no taller than the picture's, the coded rows below it that the
+//!      planes hold ([`Place::coded`]: 1088 of a 1080-row crop's), as a Mac's decoder writes its
+//!      coded picture into its surface.
 //!      CoreVideo's planes, 32 bytes into their pages, are written so by no driver: radeonsi
 //!      imports planes 256 bytes apart alone, iHD writes its luma plane only at its dma-buf's
 //!      first byte and its chroma plane only whole rows after it (`docs/video/bugs.md`, U26). A
@@ -62,24 +65,32 @@
 //!      buffer keeps CoreVideo's layout, its luma plane off its dma-buf's first byte, which iHD's
 //!      run declines.
 //!   2. **By the device's GPU** ([`GpuCopies`]): each plane copied into the plane's buffer at its
-//!      own rows and offset, the crop alone as the CPU's copy writes it, where the open made a
-//!      copier. On Linux the rt platform's copier (`gpu_copy`) takes planes in device caches
-//!      outside their surfaces: the driver's video processing writes the picture into a scratch
-//!      of the session's that lies as its imports must, and the GPU copies the crop from it into
-//!      the cache, so that a cache whose layout the driver's import refuses (CoreVideo's planes
-//!      32 bytes into their memory, rows narrower than the driver's pitch) is still written on
-//!      the GPU; it declines a plane in the guest's pages. On Windows the rt platform's copier
-//!      declines each picture, counted, so that each lands by the CPU (`rt_windows`).
+//!      own rows and offset, the crop and the coded rows below it as the CPU's copy writes them,
+//!      where the open made a copier. On Linux the rt platform's copier (`gpu_copy`) takes planes
+//!      in device caches outside their surfaces: the driver's video processing writes the
+//!      picture into a scratch of the session's that lies as its imports must, and the GPU
+//!      copies those rows from it into the cache, so that a cache whose layout the driver's
+//!      import refuses (CoreVideo's planes 32 bytes into their memory, rows narrower than the
+//!      driver's pitch) is still written on the GPU; it declines a plane in the guest's pages. On
+//!      Windows the rt platform's copier declines each picture, counted, so that each lands by
+//!      the CPU (`rt_windows`).
 //!   3. **By the CPU**: the frame read back (staged, or `vaGetImage`, the VA crate's way back),
 //!      and copied into the planes' host bytes, or into the session's staging for a plane in a
-//!      device cache.
+//!      device cache, with the coded rows below the crop that the planes hold where the first
+//!      way writes them (`ReadBack::copy_coded_into`).
 //!
 //!   Each reason a session's pictures take the third way is logged once, the GPU's copy's
 //!   refusal with the in-place write's: the copier's own where the session has none.
 //! - **VideoToolbox's paravirtual decoders** (`VaGuestDecoder`, `super::vt`): an arm64 guest's
 //!   decode lands in the IOSurface its kext lent, written there by the driver's video processing
 //!   (`Frame::write_to_guest`, the first way above) where the import check takes the surface's
-//!   layout and memory, else read back and copied by the CPU into the surface's pages. A 4:2:0
+//!   layout and memory; where the driver declines that, a 4:2:0 picture is copied there by the
+//!   session's copier, on Linux (`gpu_copy`, as the second way above copies a cache): the
+//!   driver's video processing writes it into a scratch of the session's, and the GPU copies its
+//!   crop into the surface through a buffer over its pages, made once a picture of the surface
+//!   needs it; else it is read back and copied by the CPU into the surface's pages. Each picture
+//!   copied by the GPU or the CPU is counted (`vt::GPU_COPIED`, `vt::CPU_COPIED`), and why it was
+//!   logged once a decoder and reason. A 4:2:0
 //!   stream of H.264, or of HEVC's Main or Main 10, decodes where the driver's decoder the VA
 //!   crate's decoder picks for it takes its coded size (`declines_4_2_0`, from the driver's own
 //!   answers: the least size its surfaces list, the largest its config and its surfaces list);
@@ -87,15 +98,19 @@
 //!   stream of the range extensions decodes where the driver's decoder of its chroma format and
 //!   depth takes it (`declines_range_extensions`, from the driver's own answers: the profile, its
 //!   render-target format, its surfaces' FOURCC and sizes; the VA crate's
-//!   `range_extensions_decoder`), into the guest's two-plane format of the stream
+//!   `range_extensions_decoders`), into the guest's two-plane format of the stream
 //!   (`PixelFormat::of`). Per host surface: P012 (4:2:0 at 12 bits) is read back and copied into
-//!   `tv20`/`tf20` as it is, the two laid out alike; the packed ones are split into the surface's
-//!   two planes, luma and interleaved Cb and Cr: YUY2 into `422v`/`422f`, Y210 into `x422`/`xf22`,
-//!   Y212 into `tv22`/`tf22`, Y410 into `x444`/`xf44` (its 10-bit fields moved to the top of 16
-//!   bits), Y412 into `tv44`/`tf44`, and XYUV into `444v`/`444f`, on Linux by the runtime device's
-//!   GPU where the import check passed XYUV (`xyuv`). The rest are read back and split by the
-//!   CPU, each picture counted (`video-pictures-cpu-converted`). Every other stream that is not
-//!   4:2:0 Main or Main 10 is refused at its session's start, naming why.
+//!   `tv20`/`tf20` as it is, the two laid out alike, and so is P012 of a 10-bit stream into
+//!   `x420`/`xf20`, where the driver's Main 12 decoder makes those streams' surfaces in P012
+//!   alone, as iHD's does; P012 of an 8-bit stream is read back and narrowed by the CPU into
+//!   `420v`/`420f`, each sample's top byte, each picture counted; the packed ones are split into
+//!   the surface's two planes, luma and interleaved Cb and Cr: YUY2 into `422v`/`422f`, Y210
+//!   into `x422`/`xf22`, Y212 into `tv22`/`tf22`, Y410 into `x444`/`xf44` (its 10-bit fields
+//!   moved to the top of 16 bits), Y412 into `tv44`/`tf44`, and XYUV into `444v`/`444f`, on Linux
+//!   by the runtime device's GPU where the import check passed XYUV (`xyuv`). The rest are read
+//!   back and split by the CPU, each picture counted (`video-pictures-cpu-converted`). Every
+//!   other stream that is not 4:2:0 Main or Main 10 is refused at its session's start, naming
+//!   why.
 //!   VP9 decodes there alone (`Vp9Decoder`, each sample a frame or a superframe whole): profile 0
 //!   and profile 2 at 10 bits where the driver lists them, landing as H.264's and HEVC's 4:2:0
 //!   pictures do; and profile 2 at 12 bits and profiles 1 and 3, 4:2:2 and 4:4:4 at their depths,
@@ -106,7 +121,10 @@
 //!   guest's encoder reads each source frame from the IOSurface its kext lent: written by the
 //!   runtime device's GPU from a buffer over its pages into an input of the encoder's, as an x86
 //!   guest's frames are (`encode`'s module doc), else through the host's view of its pages, which
-//!   the VA crate's encoder uploads.
+//!   the VA crate's encoder uploads. HEVC Main 4:2:2 10, an `x422` or `xf22` source, is listed
+//!   where the driver encodes it and the runtime device's GPU repacks a frame
+//!   (`repacked_profiles`): each frame is repacked into the encoder's input of one Y210 plane
+//!   (`fill`'s `videoEncodeFillY210`), and none is uploaded, so a frame the repack declines fails.
 //! - **The layout** ([`layout`]) is granularity [2, 2], so that each plane holds the crop's
 //!   even rows and columns, and the alignment the import check found for the codec's formats;
 //!   all zero where it found none.
@@ -126,6 +144,7 @@ use reims_vgpu_graphics::wire::{
 };
 #[cfg(unix)]
 use reims_vgpu_video::codec::PictureRole;
+use reims_vgpu_video::codec::encode::InputFormat;
 use reims_vgpu_video::codec::{PictureStart, vp9};
 use reims_vgpu_video::core::backend::{
     BackendError as VideoError, Chroma, DeviceWrite, PixelFormat,
@@ -147,7 +166,7 @@ use reims_vgpu_video::vaapi::{
     TargetCodec, TargetFor, VideoEncoder, Vp9Decoder, encoder_support,
 };
 use reims_vgpu_video::vaapi::{
-    Fourcc, SurfaceCapabilities, range_extensions_decoder, rt_format_names, vp9_decoder,
+    Fourcc, SurfaceCapabilities, range_extensions_decoders, rt_format_names, vp9_decoder,
 };
 #[cfg(unix)]
 use reims_vgpu_video::vaapi::{TARGET_ALIGNMENT, TargetChecks, TargetPlane, TargetShape};
@@ -186,6 +205,11 @@ mod encode;
 mod fill;
 #[cfg(unix)]
 mod gpu_copy;
+// The GPU copy's pieces the video harness's fake arm copies its pictures with.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use fill::stand_in_fills;
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use gpu_copy::{ScratchCopier, ScratchSource};
 #[cfg(windows)]
 mod rt_windows;
 #[cfg(unix)]
@@ -323,7 +347,7 @@ pub(crate) fn open_on_rt(
         return None;
     };
     let copies: Arc<dyn GpuCopies<reims_vgpu_vulkan::RtPlatform>> =
-        Arc::new(rt_windows::RtCopies::new(luid));
+        Arc::new(rt_windows::RtCopies::new(luid, Arc::clone(&runtime)));
     let rules = PlatformRules {
         references: CachedReferences::Apart,
         encodes: false,
@@ -382,6 +406,9 @@ pub(crate) fn open<P: Platform>(
 
 /// A GPU's VA-API video, as the graphics device sees it.
 struct VaapiVideo<P: Platform> {
+    /// Flush cached decoder cycles before the display and device are let go.
+    #[cfg(windows)]
+    _decoder_cache: reims_vgpu_video::vaapi::DecoderCache,
     display: Display,
     /// The device the sessions' events are made on.
     device: P::Device,
@@ -431,6 +458,7 @@ impl<P: Platform> VaapiVideo<P> {
             );
             Arc::new([])
         };
+        let encoders = repacked_profiles(encoders, copies.as_deref(), at);
         let mut caps = caps_of(&capabilities);
         caps.extend(encode::encode_caps_of(&encoders, &capabilities));
         let decoders = [
@@ -500,6 +528,8 @@ impl<P: Platform> VaapiVideo<P> {
         )
         .map(Arc::new);
         Ok(Self {
+            #[cfg(windows)]
+            _decoder_cache: display.cache_decoders(),
             display,
             device: device.clone_ref(),
             caps,
@@ -670,6 +700,10 @@ impl<P: Platform> GraphicsVideo<P> for VaapiVideo<P> {
             imports: Arc::clone(&self.imports),
             said: Vec::new(),
             #[cfg(unix)]
+            copier: (self.copies.as_ref())
+                .ok_or_else(|| "the platform makes no GPU copies".to_owned())
+                .and_then(|copies| copies.copier()),
+            #[cfg(unix)]
             gathers: xyuv::route(&self.writes_imports, &self.gathers, self.display.runtime()),
             #[cfg(windows)]
             _platform: std::marker::PhantomData,
@@ -772,17 +806,25 @@ fn sizes_of(config: &ConfigCapabilities, surfaces: Option<&SurfaceCapabilities>)
 
 /// Why the driver decodes none of an HEVC range extensions `stream`'s pictures into the surfaces
 /// the VA crate's decoder lands them from, `None` where it decodes them: on the decoder among
-/// `configs` of the profile of the stream's chroma format and depth (`range_extensions_decoder`),
+/// `configs` of the profile of the stream's chroma format and depth (`range_extensions_decoders`),
 /// of its render targets and its surfaces' FOURCC, within its sizes.
 fn declines_range_extensions(configs: &[ConfigCapabilities], stream: &Stream) -> Option<String> {
     let (chroma, bits) = (stream.chroma_format_idc, stream.luma_bits);
-    let Some((profile, rt_format, fourcc)) = range_extensions_decoder(chroma, bits) else {
+    let decoders = range_extensions_decoders(chroma, bits);
+    let Some(&first) = decoders.first() else {
         return Some(format!(
             "{NAME} decodes HEVC's range extensions of 4:2:0, 4:2:2 and 4:4:4 at 8, 10 and 12 \
              bits, not chroma_format_idc {chroma} at {bits}"
         ));
     };
-    declines_on(configs, (profile, rt_format, fourcc), "HEVC", stream)
+    // The decoder takes the first of them whose surfaces the driver lists: P012 for a 4:2:0
+    // stream of 8 or 10 bits where Main 12 makes no NV12 or P010 surfaces.
+    let mut why = declines_on(configs, first, "HEVC", stream)?;
+    for &decoder in &decoders[1..] {
+        let next = declines_on(configs, decoder, "HEVC", stream)?;
+        why = format!("{why}; {next}");
+    }
+    Some(why)
 }
 
 /// Why VA-API's decoders take none of a VP9 `stream`'s pictures, `None` where they take them.
@@ -1329,13 +1371,15 @@ impl<P: Platform> CacheTargets<P> {
 
     /// Where the driver's video processing writes a picture of `bit_depth` in its output's device
     /// cache (the module doc's first way a picture lands): the layout of the output's planes in the
-    /// cache, and the cache's memory as a dma-buf, where both planes lie in one cache made a
-    /// dma-buf for the video; `Err` with why not.
+    /// cache, the rows each holds below its crop among them where `coded` ([`Place::coded`]), and
+    /// the cache's memory as a dma-buf, where both planes lie in one cache made a dma-buf for the
+    /// video; `Err` with why not.
     fn in_cache(
         &self,
         luma: &OutputPlane<P>,
         chroma: &OutputPlane<P>,
         bit_depth: u32,
+        coded: bool,
     ) -> Result<(SurfaceLayout, CacheBytes<P>), String> {
         let (Some(cache), Some(other)) = (&luma.cache, &chroma.cache) else {
             return Err("an output in a device cache not made a dma-buf".to_owned());
@@ -1343,7 +1387,11 @@ impl<P: Platform> CacheTargets<P> {
         if cache.key() != other.key() {
             return Err("an output whose planes lie in two device caches".to_owned());
         }
-        let layout = in_place_layout(Place::of(luma), Place::of(chroma), bit_depth)?;
+        let place = |plane| match coded {
+            true => Place::of(plane).coded(),
+            false => Place::of(plane),
+        };
+        let layout = in_place_layout(place(luma), place(chroma), bit_depth)?;
         let memory = self.memory(cache, &CacheOf::of(luma))?;
         Ok((
             layout,
@@ -1604,15 +1652,26 @@ impl<P: Platform> HostDecoder<P> for VaDecoder<P> {
 /// A decoder of VideoToolbox's paravirtual path ([`GuestDecoder`]), whose pictures land in the
 /// surface the guest lent: written there by the driver's video processing where its import check
 /// takes the surface's layout and memory (the module doc's first way, `Frame::write_to_guest`),
-/// a 4:4:4 one by the runtime device's GPU where the check passed XYUV (`xyuv`), else read back
-/// and copied by the CPU into the surface's pages.
+/// a 4:4:4 one by the runtime device's GPU where the check passed XYUV (`xyuv`); a 4:2:0 one the
+/// driver declined to write there, by the session's GPU copier (`gpu_copy`) from a scratch the
+/// driver writes, through a buffer over the surface's pages made at its first such picture
+/// ([`GuestOutput::buffer_on_ask`]), on Linux, as an x86-64 guest's picture lands in a device
+/// cache the driver declined (the module doc's second way); else read back and copied by the CPU
+/// into the surface's pages. Each picture copied by the GPU is counted
+/// ([`vt::GPU_COPIED`](super::vt::GPU_COPIED)) and its driver's decline logged once a reason, and
+/// so is each picture copied by the CPU ([`vt::CPU_COPIED`](super::vt::CPU_COPIED)), the
+/// GPU's decline with the driver's.
 struct VaGuestDecoder<P: Platform> {
     codec: Codec,
     /// The id the next access unit is tagged with.
     next_id: u64,
     imports: Arc<GuestWrites>,
-    /// The reasons its pictures were copied by the CPU, each logged once.
+    /// The reasons its pictures were copied by the GPU or the CPU, each logged once.
     said: Vec<String>,
+    /// Its GPU copies of the 4:2:0 pictures the driver declined to write in place, or why it has
+    /// none.
+    #[cfg(unix)]
+    copier: Result<Box<dyn GpuCopier<P>>, String>,
     /// Its 4:4:4 pictures' way into their surfaces by the GPU (`xyuv::route`); `Err` says why
     /// there is none, or why it ended.
     #[cfg(unix)]
@@ -1635,12 +1694,30 @@ impl<P: Platform> VaGuestDecoder<P> {
         frames.map_err(video_error)
     }
 
-    /// Logs, once a decoder, why a picture was copied by the CPU.
-    fn copied_because(&mut self, why: String) {
+    /// Counts a picture copied by the CPU ([`vt::CPU_COPIED`](super::vt::CPU_COPIED)), and logs
+    /// why, once a decoder.
+    fn copied_by_cpu(&mut self, why: String) {
+        use super::vt::CPU_COPIED;
+        reims_vgpu_vulkan::answer::count_kind(CPU_COPIED);
         if !self.said.contains(&why) {
             log::info!(
                 kind:% = why;
-                "hardware video: {NAME}: a VideoToolbox picture copied by the CPU: {why}"
+                "hardware video: {NAME}: a VideoToolbox picture copied by the CPU ({CPU_COPIED}; \
+                 the rest are counted): {why}"
+            );
+            self.said.push(why);
+        }
+    }
+
+    /// Logs, once a decoder, why a picture the GPU copied (counted by the copier) was not
+    /// written in place: the driver's decline.
+    fn copied_by_gpu(&mut self, why: String) {
+        if !self.said.contains(&why) {
+            log::info!(
+                kind:% = why;
+                "hardware video: {NAME}: a VideoToolbox picture copied by the GPU from a scratch \
+                 ({}; the rest are counted): {why}",
+                super::vt::GPU_COPIED
             );
             self.said.push(why);
         }
@@ -1739,16 +1816,23 @@ impl<P: Platform> VaGuestDecoder<P> {
                 frame.surface_format_name()
             )
         } else {
-            match GuestTarget::new(&output.layout, output.memory) {
+            let in_place = match GuestTarget::new(&output.layout, output.memory) {
                 Ok(target) => match frame.write_to_guest(&target, &self.imports) {
                     Ok(DeviceWrite::Written) => return Ok(true),
                     Ok(DeviceWrite::Declined(why)) => why,
                     Err(error) => return Err(video_error(error)),
                 },
                 Err(why) => why,
+            };
+            match self.copy_by_gpu(&frame, output)? {
+                Ok(()) => {
+                    self.copied_by_gpu(in_place);
+                    return Ok(true);
+                }
+                Err(why) => format!("{in_place}; and the GPU's copy: {why}"),
             }
         };
-        self.copied_because(declined);
+        self.copied_by_cpu(declined);
         let back = frame.read_back().map_err(video_error)?;
         let view = (output.memory.host_view())
             .map_err(|error| VideoError::Malfunction(error.to_string()))?;
@@ -1808,13 +1892,58 @@ impl<P: Platform> VaGuestDecoder<P> {
             reims_vgpu_vulkan::answer::count_kind(CONVERTED_CODE);
         } else {
             back.copy_into(y, uv).map_err(video_error)?;
+            if frame.copy_converts() {
+                reims_vgpu_vulkan::answer::count_kind(CONVERTED_CODE);
+            }
         }
         drop(view);
         Ok(true)
     }
 
+    /// Copies `frame`, a 4:2:0 one the driver declined to write into `output`'s surface in
+    /// place, into it by the session's GPU copier, through the buffer over the surface's pages,
+    /// made now where the caller made none. The outer `Err` is the frame's, or a copy that failed
+    /// once submitted, after which the GPU may write the surface still; the inner says why it was
+    /// not copied so, for the CPU's copy.
+    #[cfg(unix)]
+    fn copy_by_gpu(
+        &mut self,
+        frame: &Frame,
+        output: &GuestOutput<'_, P>,
+    ) -> Result<Result<(), String>, VideoError> {
+        let copier = match &mut self.copier {
+            Ok(copier) => copier,
+            Err(why) => return Ok(Err(format!("none: {why}"))),
+        };
+        let surface = || match (output.buffer, output.buffer_on_ask) {
+            (Some(buffer), _) => Ok(buffer),
+            (None, Some(ask)) => ask(),
+            (None, None) => Err("the session makes no buffer over the surface".to_owned()),
+        };
+        let layout = (&output.layout, output.memory.length().to_u64());
+        match copier.copy_into_lent(frame, &self.imports, layout, &surface) {
+            Ok(DeviceWrite::Written) => Ok(Ok(())),
+            Ok(DeviceWrite::Declined(why)) => Ok(Err(why)),
+            Err(error) => Err(VideoError::Malfunction(format!(
+                "the GPU's copy of a picture into its surface: {error}"
+            ))),
+        }
+    }
+
+    /// On Windows, which makes no dma-buf of the driver's to write: the CPU copies each picture
+    /// the driver's video processing declined.
+    #[cfg(windows)]
+    fn copy_by_gpu(
+        &mut self,
+        _frame: &Frame,
+        _output: &GuestOutput<'_, P>,
+    ) -> Result<Result<(), String>, VideoError> {
+        Ok(Err("this host makes no dma-buf".to_owned()))
+    }
+
     /// Writes `frame`, a 4:4:4 one, into `output`'s surface by the GPU (`xyuv`). The outer `Err`
-    /// is the frame's; the inner says why it was not written so, for the CPU's split.
+    /// is the frame's, or a pass that failed once submitted (`xyuv::Gathered::Failed`); the inner
+    /// says why it was not written so, for the CPU's split.
     #[cfg(unix)]
     fn gather(
         &mut self,
@@ -1831,7 +1960,7 @@ impl<P: Platform> VaGuestDecoder<P> {
         };
         let gathered =
             (route.land(frame, &self.imports, &planes, output.buffer)).map_err(video_error)?;
-        Ok(gathered.written())
+        gathered.written().map_err(VideoError::Malfunction)
     }
 
     /// On Windows, which makes no dma-buf of the driver's to write: the CPU splits each picture.
@@ -1954,6 +2083,10 @@ impl<P: Platform> HostPicture<P> for VaPicture<P> {
             _ => None,
         };
         let bit_depth = self.frame.bit_depth();
+        // Where the planes' crop is no taller than the picture's, the rows they hold below it
+        // take the picture's coded rows ([`Place::coded`]); a plane taller than the picture keeps
+        // the zeros past it (`video_host`'s module docs, "A short picture").
+        let coded = u64::from(self.frame.height()) >= to.luma.height;
         let declined = match &self.targets {
             // In its device cache, through the cache's memory as a dma-buf, where the video
             // decodes into caches: the driver's check refused the picture's codec and format, or
@@ -1961,7 +2094,7 @@ impl<P: Platform> HostPicture<P> for VaPicture<P> {
             // left is the runs' GPU work into the caches, which the output's readers wait for.
             #[cfg(unix)]
             Some(targets) if to.luma.cached || to.chroma.cached => {
-                match targets.in_cache(to.luma, to.chroma, bit_depth) {
+                match targets.in_cache(to.luma, to.chroma, bit_depth, coded) {
                     Ok((layout, bytes)) => {
                         to.writes_only(processed(&self.frame, &layout, bit_depth))?;
                         let since = KeptMark::here();
@@ -1980,7 +2113,7 @@ impl<P: Platform> HostPicture<P> for VaPicture<P> {
                     Err(why) => why,
                 }
             }
-            _ => match in_place(to.luma, to.chroma, bit_depth) {
+            _ => match in_place(to.luma, to.chroma, bit_depth, coded) {
                 Ok((layout, pages)) => {
                     to.writes_only(processed(&self.frame, &layout, bit_depth))?;
                     match self.write_in_place(&layout, &*pages.memory, &mut || {})? {
@@ -2024,11 +2157,13 @@ impl<P: Platform> HostPicture<P> for VaPicture<P> {
         if short_of(&self.frame, to.luma) {
             to.writes_only([Extent::NONE; 2])?;
         }
+        // Where `coded`, each plane takes the coded rows below the crop it holds too.
         let rows = |plane: &HostPlane<P>| -> Result<PlaneRows<'_>, BackendError> {
             let len = usize::try_from(plane.len()).map_err(|_| "a plane past the address space")?;
+            let rows = if coded { plane.rows_held } else { plane.rows };
             let (Ok(bytes_per_row), Ok(rows), Ok(row_bytes)) = (
                 usize::try_from(plane.bytes_per_row),
-                usize::try_from(plane.rows),
+                usize::try_from(rows),
                 usize::try_from(plane.row_bytes),
             ) else {
                 return Err("a plane past the address space".into());
@@ -2044,9 +2179,39 @@ impl<P: Platform> HostPicture<P> for VaPicture<P> {
                 row_bytes,
             })
         };
-        back.copy_into(rows(&planes.luma)?, rows(&planes.chroma)?)?;
+        let (luma, chroma) = (rows(&planes.luma)?, rows(&planes.chroma)?);
+        if !coded {
+            back.copy_into(luma, chroma)?;
+            return Ok(());
+        }
+        let wrote = u64::from(back.copy_coded_into(luma, chroma)?);
+        to.wrote_rows([wrote, wrote.div_ceil(2)]);
         Ok(())
     }
+}
+
+/// `encoders` with HEVC Main 4:2:2 10 kept where `copies` makes an encode session's filler, and
+/// left out, said once, where not: its frames reach the encoder repacked by the GPU into the
+/// encoder's Y210 input alone (`fill`), and never by the CPU.
+fn repacked_profiles<P: Platform>(
+    encoders: Arc<[EncoderSupport]>,
+    copies: Option<&dyn GpuCopies<P>>,
+    at: &DisplayAt<'_>,
+) -> Arc<[EncoderSupport]> {
+    let repacked = |s: &EncoderSupport| s.profile.input_format() == InputFormat::P210;
+    if !encoders.iter().any(repacked) {
+        return encoders;
+    }
+    let why = match copies.map(|c| c.filler()) {
+        Some(Ok(_)) => return encoders,
+        Some(Err(why)) => why,
+        None => "the platform writes no encoder's inputs".to_owned(),
+    };
+    log::info!(
+        "hardware video: {NAME} at {at}: HEVC Main 4:2:2 10 encode not answered: its frames reach \
+         the encoder repacked by the GPU alone, and {why}"
+    );
+    encoders.iter().filter(|s| !repacked(s)).cloned().collect()
 }
 
 /// What makes the GPU copies of a video's sessions (the module doc's second way): one copier a
@@ -2104,6 +2269,23 @@ pub(crate) trait GpuCopier<P: Platform>: Send {
         imports: &GuestWrites,
         luma: &OutputPlane<P>,
         chroma: &OutputPlane<P>,
+    ) -> Result<DeviceWrite, BackendError>;
+
+    /// Writes `frame` into the two planes of a surface an arm64 guest lent, laid out as `layout`
+    /// in its `length` bytes, through the buffer of the device's over its pages from its first
+    /// byte that `surface` makes, asked for once nothing else declined the picture: its crop as
+    /// the CPU's copy writes it (`VaGuestDecoder`), once its decode is done; and returns once the
+    /// GPU wrote it, counted ([`vt::GPU_COPIED`](super::vt::GPU_COPIED)). As [`Self::copy`]
+    /// otherwise: [`DeviceWrite::Declined`] with why, nothing written, where it cannot; `Err`
+    /// where the decode failed, or the copy failed once on the GPU, which may write the surface
+    /// still.
+    #[cfg(unix)]
+    fn copy_into_lent<'s>(
+        &mut self,
+        frame: &Frame,
+        imports: &GuestWrites,
+        surface_layout: (&SurfaceLayout, u64),
+        surface: &dyn Fn() -> Result<&'s P::Buffer, String>,
     ) -> Result<DeviceWrite, BackendError>;
 }
 
@@ -2182,12 +2364,13 @@ fn short_of<P: Platform>(frame: &Frame, luma: &OutputPlane<P>) -> bool {
 
 /// The layout of a frame of `bit_depth` written in place in the planes `luma` and `chroma`, and
 /// the memory they lie in: a buffer of the planes' formats, each plane its rows and starts in the
-/// memory, its even width and height within the rows it holds; `Err` with why it is not written
-/// in place.
+/// memory, its even width and height within the rows it holds, the rows it holds below its crop
+/// among them where `coded` ([`Place::coded`]); `Err` with why it is not written in place.
 fn in_place<P: Platform>(
     luma: &OutputPlane<P>,
     chroma: &OutputPlane<P>,
     bit_depth: u32,
+    coded: bool,
 ) -> Result<(SurfaceLayout, PlanePages), String> {
     let (Some(luma_pages), Some(chroma_pages)) = (&luma.pages, &chroma.pages) else {
         let why = if luma.cached || chroma.cached {
@@ -2213,6 +2396,10 @@ fn in_place<P: Platform>(
     let (Some(luma), Some(chroma)) = (place(luma, luma_pages), place(chroma, chroma_pages)) else {
         return Err("an output past 2^64 bytes".to_owned());
     };
+    let (luma, chroma) = match coded {
+        true => (luma.coded(), chroma.coded()),
+        false => (luma, chroma),
+    };
     let layout = in_place_layout(luma, chroma, bit_depth)?;
     Ok((layout, luma_pages.clone()))
 }
@@ -2227,6 +2414,19 @@ struct Place {
     width: u64,
     height: u64,
     rows_held: u64,
+}
+
+impl Place {
+    /// The place as a coded picture's ([`in_place`]): its rows the rows the plane holds, which a
+    /// surface laid out for the picture's coded rows holds below its crop (1088 of a 1080-row
+    /// crop's), where it holds more, so that the video processing writes the coded rows there,
+    /// as a Mac's decoder writes its coded picture into its surface.
+    fn coded(self) -> Self {
+        Place {
+            height: self.height.max(self.rows_held),
+            ..self
+        }
+    }
 }
 
 #[cfg(unix)]

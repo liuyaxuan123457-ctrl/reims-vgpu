@@ -86,6 +86,7 @@
 #include "RgfxAnswerWait.hpp"
 #include "RgfxIOSurfaceKPI.hpp"
 #include "RgfxSurfaceCaches.hpp"
+#include "RgfxSurfaceHold.hpp"
 #include "RgfxSurfaceLocks.hpp"
 #include "RgfxTrace.hpp"
 
@@ -164,9 +165,16 @@ struct LockState {
 	// Under `lock`: the CPU locks that slept for their block's release, and the longest wait
 	// (rgfxSurfaceLocksReleaseWaits).
 	RgfxReleaseLockWaits releaseWaits;
+	// Under `lock`: the read-write locks waiting on a raised hold word now, which the device's
+	// vector wakes (rgfxSurfaceLocksWake), and the locks that waited so and their waits so far
+	// (RgfxSurfaceHold.hpp).
+	uint32_t holdWaiting;
+	uint64_t holdLocks;
+	uint64_t holdWaits;
 };
 LockState state = {nullptr, {nullptr, 0, kMaxUses, nullptr, 0, kMaxQueues}, nullptr, 0, 0, 0,
-                   kRetireWaitMs, 0, {nullptr, 0, kMaxCached}, 0, 0, 0, {}, false, 0, {0, 0}};
+                   kRetireWaitMs, 0, {nullptr, 0, kMaxCached}, 0, 0, 0, {}, false, 0, {0, 0},
+                   0, 0, 0};
 
 // Under state.lock: where the table of cached surfaces grows and is full, it doubles
 // (rgfxCacheGrow). Where the memory is not there, it stays as it is, and the add finds no room,
@@ -242,6 +250,8 @@ bool surfaceHolds(OSObject *surface, UInt64 phys)
 }
 
 void wakeLocked();
+RgfxHoldWaited holdLock(RgfxAccelerator *accel, uint64_t key, volatile uint32_t *word, bool seeds,
+                        uint32_t unlockSeed);
 
 // The time `ms` milliseconds past `start` (mach_absolute_time's units).
 uint64_t deadlineAfter(uint64_t start, uint64_t ms)
@@ -473,7 +483,7 @@ void surfaceControl(void *accelerator, RgfxDeviceCache *cache, uint32_t op, uint
 			if (c != nullptr && c->object != nullptr) {
 				const auto *surface = static_cast<const OSObject *>(c->object);
 				// IOSurface's getter under state.lock, kept there on purpose: it loads a field and
-				// takes no lock (read from IOSurface's x86_64 code in macOS 26.6's KDK), and op 5
+				// takes no lock (IOSurface of macOS 26.6), and op 5
 				// calls it holding IOSurface's own lock at each client's release, which a getter
 				// taking that lock could not do (the lock order, ContextState in
 				// RgfxAcceleratorContexts.cpp).
@@ -622,6 +632,16 @@ void surfaceControl(void *accelerator, RgfxDeviceCache *cache, uint32_t op, uint
 			const uint64_t gen = rgfxCacheReadWriteLock(state.caches, key, seeds, unlockSeed);
 			if (c->genAt)
 				__atomic_store_n(c->genAt, gen, __ATOMIC_RELEASE);
+			// The hold (RgfxSurfaceHold.hpp): the generation stored, then after a full fence the
+			// block's hold word read, and while the host holds it raised around a make that
+			// copies the pages out and back, the lock waits, so its writes land after the copy
+			// back, or the host reads the new generation and makes nothing in place.
+			const RgfxHoldWaited held = c->holdAt && accel->surfaceHold()
+			                                ? holdLock(accel, key, c->holdAt, seeds, unlockSeed)
+			                                : RgfxHoldWaited::kLowered;
+			if (held == RgfxHoldWaited::kGaveUp)
+				waitedFor = "the host's hold of its pages, its thread aborted or the device "
+				            "stopped";
 		}
 	}
 	IOLockUnlock(state.lock);
@@ -635,6 +655,55 @@ void surfaceControl(void *accelerator, RgfxDeviceCache *cache, uint32_t op, uint
 		IOLog("RGFX: WARN: a CPU lock of IOSurface %u by %s[%d] goes on after %llu ms with %s\n",
 		      surfaceId, name, proc_selfpid(), waitedMs, waitedFor);
 	}
+}
+
+// A read-write lock's wait on its cached block's raised hold word `word` (RgfxSurfaceHold.hpp),
+// under state.lock: each wait (rgfxHoldSleep) a sleep on the table until the device's vector
+// wakes it (rgfxSurfaceLocksWake, the host's RGFX_EVT_SURFACE_HOLD_LOWERED among the vector's
+// events, or the device's stop) or kRgfxHoldWaitMs passes, ending the wait where the device
+// answers no more or the thread was aborted. After each sleep the lock waits where rgfxHoldWordNow says: a block
+// gone holds no hold, and a new block of the surface takes the lock's generation (its CPU
+// generation moved as the lock moved the old one's, with the lock's seeds, `seeds` and
+// `unlockSeed`) before the lock reads its word. It waits as long as the host's span lasts. How the
+// wait ended: lowered, or given up (the thread aborted, or the device stopped).
+RgfxHoldWaited holdLock(RgfxAccelerator *accel, uint64_t key, volatile uint32_t *word, bool seeds,
+                        uint32_t unlockSeed)
+{
+	uint32_t waits = 0;
+	state.holdWaiting++;
+	const auto wakes = []() { return state.wakes; };
+	const auto up = [accel]() {
+		IOLockUnlock(state.lock);
+		const bool answers = accel->deviceAnswers();
+		IOLockLock(state.lock);
+		return answers;
+	};
+	const auto sleepOnce = []() {
+		uint64_t deadline = 0;
+		clock_interval_to_deadline(kRgfxHoldWaitMs, kMillisecondScale, &deadline);
+		return IOLockSleepDeadline(state.lock, &state.table, deadline, THREAD_INTERRUPTIBLE) !=
+		       THREAD_INTERRUPTED;
+	};
+	const auto rewatch = [key, &word, seeds, unlockSeed]() {
+		const RgfxCachedSurface *c = rgfxCacheFind(state.caches, key);
+		static volatile uint32_t lowered = 0;
+		word = rgfxHoldWordNow(word, c != nullptr ? c->holdAt : nullptr, &lowered,
+		                       [key, seeds, unlockSeed]() {
+			                       const uint64_t gen =
+			                           rgfxCacheReadWriteLock(state.caches, key, seeds, unlockSeed);
+			                       const RgfxCachedSurface *now = rgfxCacheFind(state.caches, key);
+			                       if (now != nullptr && now->genAt != nullptr)
+				                       __atomic_store_n(now->genAt, gen, __ATOMIC_RELEASE);
+		                       });
+	};
+	const RgfxHoldWaited ended = rgfxHoldWait(
+	    word, [&]() { return rgfxHoldSleep(wakes, up, sleepOnce, rewatch); }, &waits);
+	state.holdWaiting--;
+	if (waits) {
+		state.holdLocks++;
+		state.holdWaits += waits;
+	}
+	return ended;
 }
 
 // Wakes the waiting locks, and counts the wake for a lock looking meanwhile. Under state.lock.
@@ -686,6 +755,11 @@ bool rgfxSurfaceLocksAttach(RgfxAccelerator *accel, task_t task, uint32_t surfac
 	return true;
 }
 
+void *rgfxSurfaceLocksRoot(RgfxAccelerator *accel)
+{
+	return startRoot(accel) ? state.root : nullptr;
+}
+
 OSObject *rgfxSurfaceLocksLookup(RgfxAccelerator *accel, task_t task, uint32_t surfaceId)
 {
 	if (!startRoot(accel))
@@ -709,8 +783,8 @@ IOReturn rgfxSurfaceLocksSeeds(RgfxAccelerator *accel, task_t task, uint32_t sur
 	OSObject *surface = rgfxSurfaceLocksLookup(accel, task, surfaceId);
 	if (!surface)
 		return kIOReturnNotFound;
-	// IOSurface's getters load a field each and take no lock (read from its x86_64 code in macOS
-	// 26.7.1's KDK): a lock or an unlock between the two loads leaves them a step apart, which
+	// IOSurface's getters load a field each and take no lock (IOSurface of macOS
+	// 26.7.1): a lock or an unlock between the two loads leaves them a step apart, which
 	// the next ask reads again.
 	*lockSeed = rgfxIOSurfaceLockSeed(surface);
 	*unlockSeed = rgfxIOSurfaceUnlockSeed(surface);
@@ -724,7 +798,7 @@ bool rgfxSurfaceLocksMapsAt(OSObject *surface, task_t task, UInt64 address, UInt
 	if (!md || !length || length > md->getLength())
 		return false;
 	// IOSurfaceClient::mapInTask maps the surface's memory descriptor whole into the client's
-	// task, anywhere, read-only or not (read from IOSurface 393.5.8's code). kIOMapReference only
+	// task, anywhere, read-only or not (IOSurface 393.5.8). kIOMapReference only
 	// finds a mapping that exists, never makes one (IOMemoryDescriptor.h), and with no
 	// kIOMapAnywhere only one at `address`, of the same read-only-ness, holding the descriptor's
 	// first `length` bytes (IOMemoryMap::copyCompatible, read from xnu-12377.121.6): the
@@ -927,7 +1001,7 @@ bool rgfxSurfaceLocksFresh(OSObject *surface, UInt64 length, uint64_t listed)
 	// Called out of the contexts' lock (acquireSurfaceBlock), whose holder would hold every
 	// process's block allocations and surface asks for the count, which took up to 81.8 ms
 	// (above). It takes no lock of the kext's: IOSurface's getters here load a field and
-	// take no lock (read from IOSurface's x86_64 code in macOS 26.6's KDK), and the count maps and
+	// take no lock (IOSurface of macOS 26.6), and the count maps and
 	// walks the surface's memory through IOKit and the VM, never IOSurface.
 	const uint32_t seed = rgfxIOSurfaceLockSeed(surface);
 	IOMemoryDescriptor *md = OSDynamicCast(IOMemoryDescriptor, rgfxIOSurfaceMemory(surface));
@@ -1008,6 +1082,9 @@ RgfxDeferAnswer rgfxSurfaceLocksDefer(RgfxAccelerator *accel, OSObject *surface,
 		c->genAt = reinterpret_cast<volatile uint64_t *>(header->getVirtualAddress() +
 		                                                 kRgfxSurfaceCpuGenOffset);
 		__atomic_store_n(c->genAt, 0, __ATOMIC_RELEASE);
+		c->holdAt = reinterpret_cast<volatile uint32_t *>(header->getVirtualAddress() +
+		                                                  rgfxSurfaceHoldFrom(size));
+		__atomic_store_n(c->holdAt, 0u, __ATOMIC_RELEASE);
 		c->map = header;
 		c->wire = memory;
 		c->clientsAt = reinterpret_cast<volatile uint32_t *>(header->getVirtualAddress() +
@@ -1021,7 +1098,7 @@ RgfxDeferAnswer rgfxSurfaceLocksDefer(RgfxAccelerator *accel, OSObject *surface,
 		c->size = size;
 		c->length = length;
 		// IOSurface's getter, as in op 5, under state.lock, kept there on purpose: it loads a field
-		// and takes no lock (read from IOSurface's x86_64 code in macOS 26.6's KDK), and op 5 calls
+		// and takes no lock (IOSurface of macOS 26.6), and op 5 calls
 		// it holding IOSurface's own lock at each client's release, which a getter taking that lock
 		// could not do (the lock order, ContextState in RgfxAcceleratorContexts.cpp).
 		rgfxCacheNoteClients(state.caches, key, rgfxIOSurfaceClientCount(surface));
@@ -1280,7 +1357,8 @@ bool rgfxSurfaceLocksForget(void *cache, void *surface, UInt64 offset, bool rele
 }
 
 bool rgfxSurfaceCacheAdd(RgfxAccelerator *accel, void *cache, void *surface, UInt64 offset,
-                         uint32_t surfaceId, IOMemoryMap *header, UInt32 genOffset)
+                         uint32_t surfaceId, IOMemoryMap *header, UInt32 genOffset,
+                         UInt64 holdOffset)
 {
 	if (!cache || !surface || !header || !startLocks())
 		return false;
@@ -1300,6 +1378,9 @@ bool rgfxSurfaceCacheAdd(RgfxAccelerator *accel, void *cache, void *surface, UIn
 	wire->retain();
 	auto *genAt = reinterpret_cast<volatile uint64_t *>(header->getVirtualAddress() + genOffset);
 	__atomic_store_n(genAt, 0, __ATOMIC_RELEASE);
+	auto *holdAt =
+	    reinterpret_cast<volatile uint32_t *>(header->getVirtualAddress() + holdOffset);
+	__atomic_store_n(holdAt, 0u, __ATOMIC_RELEASE);
 	const uint64_t key = reinterpret_cast<uintptr_t>(cache);
 	IOLockLock(state.lock);
 	// IOSurface gives a surface one device cache, so the surface's previous block may still be
@@ -1324,6 +1405,7 @@ bool rgfxSurfaceCacheAdd(RgfxAccelerator *accel, void *cache, void *surface, UIn
 	}
 	if (c) {
 		c->genAt = genAt;
+		c->holdAt = holdAt;
 		c->map = header;
 		c->wire = wire;
 		c->clientsAt = reinterpret_cast<volatile uint32_t *>(header->getVirtualAddress() +
@@ -1333,7 +1415,7 @@ bool rgfxSurfaceCacheAdd(RgfxAccelerator *accel, void *cache, void *surface, UIn
 		c->object = surface;
 		noteFirstRefill(*c);
 		// IOSurface's getter, as in op 5, under state.lock, kept there on purpose: it loads a field
-		// and takes no lock (read from IOSurface's x86_64 code in macOS 26.6's KDK), and op 5 calls
+		// and takes no lock (IOSurface of macOS 26.6), and op 5 calls
 		// it holding IOSurface's own lock at each client's release, which a getter taking that lock
 		// could not do (the lock order, ContextState in RgfxAcceleratorContexts.cpp).
 		rgfxCacheNoteClients(state.caches, key,
@@ -1395,7 +1477,7 @@ void rgfxSurfaceCacheNoteClients(UInt64 offset)
 	IOLockLock(state.lock);
 	RgfxCachedSurface *c = rgfxCacheAtBlock(state.caches, offset);
 	// IOSurface's getter, as in op 5, under state.lock, kept there on purpose: it loads a field and
-	// takes no lock (read from IOSurface's x86_64 code in macOS 26.6's KDK), and op 5 calls it
+	// takes no lock (IOSurface of macOS 26.6), and op 5 calls it
 	// holding IOSurface's own lock at each client's release, which a getter taking that lock could
 	// not do (the lock order, ContextState in RgfxAcceleratorContexts.cpp).
 	if (c != nullptr && c->object != nullptr)
@@ -1578,7 +1660,7 @@ void rgfxSurfaceLocksWake()
 	if (!__atomic_load_n(&state.lock, __ATOMIC_ACQUIRE))
 		return;
 	IOLockLock(state.lock);
-	if (state.table.useCount)
+	if (state.table.useCount || state.holdWaiting)
 		wakeLocked();
 	IOLockUnlock(state.lock);
 }

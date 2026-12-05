@@ -598,9 +598,10 @@ struct Context {
 	std::atomic<bool> output_said{false};
 };
 
-// The live sessions, whose output textures go when AppleGVA frees its frames' pool.
-std::mutex g_sessionLock;
-std::vector<Context *> g_sessions;
+// The live sessions, whose output textures go when AppleGVA frees its frames' pool. Never
+// destroyed, as the other locks and lists here: a decode's thread may run while the process exits.
+std::mutex &g_sessionLock = *new std::mutex();
+std::vector<Context *> &g_sessions = *new std::vector<Context *>();
 
 // Bitstream buffers, by AppleGVA's pool type: whole pages, which a decode copies its access unit
 // out of (RgfxVideoChannel.hpp).
@@ -623,8 +624,8 @@ struct Driver {
 };
 
 // The live drivers, and their pools, under g_poolLock.
-std::mutex g_poolLock;
-std::vector<Driver *> g_drivers;
+std::mutex &g_poolLock = *new std::mutex();
+std::vector<Driver *> &g_drivers = *new std::vector<Driver *>();
 
 // `handle` as a live driver, under g_poolLock; null where it names none.
 Driver *liveDriver(uint64_t handle)
@@ -692,7 +693,7 @@ struct Token {
 	bool published;
 };
 constexpr size_t kTokens = 1024;
-std::mutex g_tokenLock;
+std::mutex &g_tokenLock = *new std::mutex();
 Token g_tokens[kTokens];
 uint64_t g_seqno;
 
@@ -1302,8 +1303,12 @@ constexpr size_t kEncodePool = 0x000, kEncodeIndex = 0x004, kEncodeCapacity = 0x
 constexpr size_t kNalUnitType = 0x0c;
 constexpr uint32_t kNalIdr = 5;
 // The rate control (the record at P+0x328): its mode, 0 for a QP of AppleGVA's own a frame, and
-// that QP. What the other modes and the other fields hold is not read yet.
-constexpr size_t kRateMode = 0x00, kRateQp = 0x10, kRateFrameRate = 0x24;
+// that QP. What the other modes and the other fields hold is not read yet. The driver forwards the
+// words at +0x24 and +0x28, whose meaning nothing states, as the host's frame rate (numerator and
+// denominator; a 0 in either sends none). Under mode 0 both read 0 in every frame of a 1080p
+// session at 30 frames a second, with a data rate limit and without (measured on a macOS 26.7.2
+// guest, RTX 3090 host, 2026-12-03), so the host gets no frame rate.
+constexpr size_t kRateMode = 0x00, kRateQp = 0x10, kRateField24 = 0x24, kRateField28 = 0x28;
 constexpr uint32_t kRateConstantQp = 0;
 // The length record (P+0x330): the access unit's length in bits, which AppleGVA reads once the
 // command is done (it takes none of 7 bits or fewer). AppleGVA's rate control reads the word at
@@ -1355,8 +1360,8 @@ bool encodeSettings(Context *context, const uint8_t *P, IOSurfaceRef source,
 	// AppleGVA codes each frame's own keyframes (its NAL header says which): the host makes none
 	// of its own.
 	s.key_frame_interval = UINT32_MAX;
-	s.frame_rate_num = u32At(rate, kRateFrameRate);
-	s.frame_rate_den = u32At(rate, kRateFrameRate + 4);
+	s.frame_rate_num = u32At(rate, kRateField24);
+	s.frame_rate_den = u32At(rate, kRateField28);
 	if (s.frame_rate_num == 0 || s.frame_rate_den == 0)
 		s.frame_rate_num = s.frame_rate_den = 0;
 	s.quality = 50;
@@ -2044,8 +2049,11 @@ uint64_t answer(int entry, uint64_t a0, uint64_t a1, uint64_t a2)
 			return kBadArgument;
 		for (uint32_t i = 0; i < l->count; i++) {
 			ContextParam &param = l->params[i];
-			// A parameter the driver does not know is left as it came, success, as AMD's driver
-			// answers it.
+			// A parameter the driver does not know is left as it came, and the list is answered
+			// success. What AMD's driver answers for one has not been measured, and no guest was
+			// seen asking: 63 H.264 encode sessions and the decodes of their streams asked no
+			// GetContextParameter at all (measured on a macOS 26.7.2 guest, RTX 3090 host,
+			// 2026-12-03).
 			if (param.id != kParamTileInfo)
 				continue;
 			const uint32_t codec = param.sub_id == kCodecH264   ? RGFX_VIDEO_CODEC_H264

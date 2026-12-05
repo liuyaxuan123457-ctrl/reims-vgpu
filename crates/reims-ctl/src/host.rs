@@ -5,15 +5,16 @@
 //! - Linux and Windows on x86-64: [`Profile::Q35X86_64`], `q35` booted through OpenCore, with
 //!   reims-vgpu's own GPU device, on KVM on Linux and on the Windows Hypervisor Platform (WHPX)
 //!   on Windows;
-//! - an arm64 Mac, arm64 Linux and Linux on x86-64: [`Profile::VmappleArm64`], QEMU's `vmapple`
-//!   booted by Ambrosia (ambrosia.rs), with reims-vgpu's own GPU device, whose VMs reims-ctl
-//!   makes by restoring macOS from an IPSW (restore.rs): on Hypervisor.framework (HVF) on a Mac,
-//!   on KVM on arm64 Linux, and emulated by QEMU's TCG on x86-64, where an arm64 guest runs
-//!   several times slower than on an arm64 host. On Linux on x86-64 it is the second profile, an
-//!   IPSW's, and q35 the default.
+//! - an arm64 Mac, arm64 Linux, and Linux and Windows on x86-64: [`Profile::VmappleArm64`],
+//!   QEMU's `vmapple` booted by Ambrosia (ambrosia.rs), with reims-vgpu's own GPU device, whose
+//!   VMs reims-ctl makes by restoring macOS from an IPSW (restore.rs): on Hypervisor.framework
+//!   (HVF) on a Mac, on KVM on arm64 Linux, and emulated by QEMU's TCG on x86-64, where an arm64
+//!   guest runs several times slower than on an arm64 host. On x86-64 it is the second profile,
+//!   an IPSW's, and q35 the default. Of Windows we have only a contributor's report (PR 203):
+//!   macOS 27.2.1 booted to its desktop on Windows 11, on an Intel Core i7-12700H with an RTX
+//!   3060 Laptop GPU; the lab has run none there (docs/qemu.md, "arm64 guests").
 //!
-//! Any other host runs none ([`UNSUPPORTED`]). Windows on x86-64 runs no arm64 VM: its QEMU is
-//! built for x86-64 guests alone (scripts/install-ctl.sh).
+//! Any other host runs none ([`UNSUPPORTED`]).
 //!
 //! Another host or guest architecture is another profile (x86-64 guests on an Intel Mac would be
 //! `q35` on HVF, without the memfd RAM only Linux has): add it here and in `qemu.rs`.
@@ -24,7 +25,7 @@ use std::fmt;
 
 /// What reims-ctl tells a host it runs no VMs on, for a create or a start there.
 pub const UNSUPPORTED: &str = "reims-ctl runs x86-64 VMs on Linux and Windows x86-64 hosts, \
-                               and arm64 VMs on arm64 Macs, arm64 Linux and Linux on x86-64";
+                               and arm64 VMs on arm64 Macs, arm64 Linux, and x86-64 Linux and Windows";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os {
@@ -105,10 +106,268 @@ pub fn avx512_xstate_offsets() -> Option<[u32; 3]> {
     None
 }
 
+/// The first macOS whose x86-64 guests need AVX2 of the host's CPU, which a KVM or WHPX guest's
+/// CPU has only where the host's has: QEMU drops a feature the host lacks from any CPU model.
+/// **Measured** 2026-12-03 under KVM on a Core i9-13900H, with AVX2 hidden from the guest
+/// (potluck jobs m3-max-86342 and m3-max-86386): macOS 13.7.8, 14.8.9, 15.8.2 and 26.7.2 on
+/// reims-ctl's Skylake-Client-noTSX-IBRS line with `-avx2`, and 26.7.2 also on that line with
+/// what an Ivy Bridge lacks hidden too (FMA, BMI1, BMI2, MOVBE, LZCNT, RDSEED, ADX, SMAP,
+/// INVPCID, XSAVEC and PCID) and on IvyBridge-IBRS. In every boot the kernel starts and mounts
+/// the system, then launchd cannot load `/usr/lib/libSystem.B.dylib` ("no dyld cache": the
+/// system's shared cache is built for CPUs with AVX2 alone), the kernel panics ("initproc failed
+/// to start") and the VM restarts, over and over. A user's report of macOS 26.7.3 on a Xeon E5
+/// v2 (Ivy Bridge-EP, no AVX2) stopping at OpenCore's handoff did not reproduce. No macOS before
+/// 13 was booted without AVX2 here, so none is refused: the bound moves only on evidence. A
+/// create refuses such a VM, and doctor names the CPU; a start refuses nothing, since a user's
+/// own CPU arguments and kexts run such a macOS on such a CPU, so a VM of it made elsewhere
+/// still restarts at its first process with no word of ours.
+pub const AVX2_FROM_MACOS: u32 = 13;
+
+/// Whether the host's CPU runs AVX2 code, as CPUID and the OS's saved state say
+/// (`is_x86_feature_detected!`); None on a host other than x86-64, whose x86-64 VMs reims-ctl
+/// does not make.
+pub fn has_avx2() -> Option<bool> {
+    #[cfg(test)]
+    if let Some(avx2) = tests::AVX2.with(|a| *a.borrow()) {
+        return avx2;
+    }
+    cpu_has_avx2()
+}
+
+#[cfg(target_arch = "x86_64")]
+fn cpu_has_avx2() -> Option<bool> {
+    Some(std::arch::is_x86_feature_detected!("avx2"))
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn cpu_has_avx2() -> Option<bool> {
+    None
+}
+
+/// The CPU model an x86-64 guest's `-cpu` names in place of reims-ctl's own
+/// (`vm::default_cpu_model`, Skylake-Client-noTSX-IBRS) on a host whose CPU lacks AVX2
+/// ([`model_without_avx2`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostModel {
+    /// QEMU's model: the newest of [`model_without_avx2`]'s whose features the host's CPU has.
+    pub name: &'static str,
+    /// `+feature`, by QEMU's name, for each feature of reims-ctl's own model that `name` lacks
+    /// and the host's CPU has, in [`model_without_avx2`]'s order.
+    pub flags: Vec<String>,
+    /// The `+feature`s of reims-ctl's own flags (`vm::default_cpu_flags`) whose feature the
+    /// host's CPU lacks: the line leaves them out of the VM's flags.
+    pub drop: Vec<String>,
+}
+
+/// What an x86-64 guest's CPU line names on a host whose CPU has the features `has` answers yes for
+/// (QEMU's names), where reims-ctl's own model, Skylake-Client-noTSX-IBRS, would name a CPU the
+/// host is not: None where the host has AVX2, and the VM's model stays. Otherwise a line that names
+/// no model the host's CPU is not and no feature it lacks: the newest of IvyBridge, SandyBridge,
+/// Westmere and Nehalem whose features the host has (`-IBRS`, its IBRS variant, where the host has
+/// IBRS), then `+` each feature of Skylake-Client-noTSX-IBRS that the model lacks and the host has,
+/// and reims-ctl's own flags without those whose feature the host lacks ([`HostModel::drop`]). The
+/// guest's feature bits are then what Skylake-Client-noTSX-IBRS gave it on that host, where QEMU
+/// dropped what the host lacks with `check`'s warning, but for KVM's own x2APIC, TSC deadline timer
+/// and ARAT on a CPU whose CPUID lacks them. Nehalem is the floor: an older CPU gets its name. An
+/// AMD CPU gets the Intel model whose features it has, since no Mac has an AMD CPU. The guest's
+/// family and model are OpenCore's leaf 1 spoof in an image reims-util makes (docs/qemu.md, "x86-64
+/// macOS guests: the CPU model"); macOS 13 and later on such a host still stop at their first
+/// process ([`AVX2_FROM_MACOS`]).
+pub fn model_without_avx2(has: &dyn Fn(&str) -> bool) -> Option<HostModel> {
+    if has("avx2") {
+        return None;
+    }
+    // Newest first: each model, its IBRS variant, and the features it has beyond the next; a
+    // host has a model where it has those of the model and of every one after it.
+    const MODELS: [(&str, &str, &[&str]); 4] = [
+        (
+            "IvyBridge",
+            "IvyBridge-IBRS",
+            &["f16c", "rdrand", "fsgsbase", "smep", "erms"],
+        ),
+        (
+            "SandyBridge",
+            "SandyBridge-IBRS",
+            &[
+                "avx",
+                "xsave",
+                "xsaveopt",
+                "rdtscp",
+                "x2apic",
+                "tsc-deadline",
+            ],
+        ),
+        ("Westmere", "Westmere-IBRS", &["aes", "pclmulqdq", "arat"]),
+        ("Nehalem", "Nehalem-IBRS", &[]),
+    ];
+    // Skylake-Client-noTSX-IBRS's features beyond IvyBridge's, but for AVX2, which the host
+    // lacks, and TSX, which the model leaves out.
+    const SKYLAKES: [&str; 13] = [
+        "pcid",
+        "fma",
+        "movbe",
+        "bmi1",
+        "bmi2",
+        "abm",
+        "3dnowprefetch",
+        "invpcid",
+        "rdseed",
+        "adx",
+        "smap",
+        "xsavec",
+        "xgetbv1",
+    ];
+    let i = (0..MODELS.len()).find(|&i| {
+        MODELS[i..]
+            .iter()
+            .all(|(_, _, needs)| needs.iter().all(|f| has(f)))
+    })?;
+    let (plain, ibrs, _) = MODELS[i];
+    let lacks = SKYLAKES
+        .iter()
+        .chain(MODELS[..i].iter().flat_map(|(_, _, needs)| needs.iter()));
+    let flags = lacks.filter(|f| has(f)).map(|f| format!("+{f}")).collect();
+    let drop = crate::vm::default_cpu_flags()
+        .split(',')
+        .filter(|f| f.strip_prefix('+').is_some_and(|f| !has(f)))
+        .map(String::from)
+        .collect();
+    Some(HostModel {
+        name: if has("spec-ctrl") { ibrs } else { plain },
+        flags,
+        drop,
+    })
+}
+
+/// [`model_without_avx2`] of this host's CPU, by [`has_avx2`] and CPUID: None on a CPU with
+/// AVX2, and on a host other than x86-64.
+pub fn host_model_without_avx2() -> Option<HostModel> {
+    if has_avx2() != Some(false) {
+        return None;
+    }
+    model_without_avx2(&|f| f != "avx2" && cpuid_has(f))
+}
+
+/// Whether CPUID gives this host's CPU `feature`, by QEMU's name: one of those
+/// [`model_without_avx2`] asks of a host; false for another.
+#[cfg(target_arch = "x86_64")]
+fn cpuid_has(feature: &str) -> bool {
+    use std::arch::x86_64::{__cpuid, __cpuid_count};
+    // The leaf, its subleaf, the register (EAX 0, EBX 1, ECX 2, EDX 3) and the bit.
+    let (leaf, sub, reg, bit): (u32, u32, usize, u32) = match feature {
+        "pclmulqdq" => (1, 0, 2, 1),
+        "ssse3" => (1, 0, 2, 9),
+        "fma" => (1, 0, 2, 12),
+        "pcid" => (1, 0, 2, 17),
+        "sse4.2" => (1, 0, 2, 20),
+        "x2apic" => (1, 0, 2, 21),
+        "movbe" => (1, 0, 2, 22),
+        "popcnt" => (1, 0, 2, 23),
+        "tsc-deadline" => (1, 0, 2, 24),
+        "aes" => (1, 0, 2, 25),
+        "xsave" => (1, 0, 2, 26),
+        "avx" => (1, 0, 2, 28),
+        "f16c" => (1, 0, 2, 29),
+        "rdrand" => (1, 0, 2, 30),
+        "fsgsbase" => (7, 0, 1, 0),
+        "bmi1" => (7, 0, 1, 3),
+        "smep" => (7, 0, 1, 7),
+        "bmi2" => (7, 0, 1, 8),
+        "erms" => (7, 0, 1, 9),
+        "invpcid" => (7, 0, 1, 10),
+        "rdseed" => (7, 0, 1, 18),
+        "adx" => (7, 0, 1, 19),
+        "smap" => (7, 0, 1, 20),
+        "spec-ctrl" => (7, 0, 3, 26),
+        "arat" => (6, 0, 0, 2),
+        "xsaveopt" => (0xd, 1, 0, 0),
+        "xsavec" => (0xd, 1, 0, 1),
+        "xgetbv1" => (0xd, 1, 0, 2),
+        "abm" => (0x8000_0001, 0, 2, 5),
+        "3dnowprefetch" => (0x8000_0001, 0, 2, 8),
+        "rdtscp" => (0x8000_0001, 0, 3, 27),
+        _ => return false,
+    };
+    if __cpuid(leaf & 0x8000_0000).eax < leaf {
+        return false;
+    }
+    let r = __cpuid_count(leaf, sub);
+    ([r.eax, r.ebx, r.ecx, r.edx][reg] >> bit) & 1 == 1
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn cpuid_has(_feature: &str) -> bool {
+    false
+}
+
+/// Why an x86-64 VM of macOS `major` does not run on this host, where that macOS needs AVX2
+/// ([`AVX2_FROM_MACOS`]) and the host's CPU has none; None where it runs.
+pub fn without_avx2(major: u32) -> Option<String> {
+    if major < AVX2_FROM_MACOS {
+        return None;
+    }
+    no_avx2(&format!("x86-64 macOS {major} needs"))
+}
+
+/// Why no x86-64 macOS from [`AVX2_FROM_MACOS`] on runs on this host, whose CPU has no AVX2:
+/// doctor's cpu line. None where they run.
+pub fn without_avx2_from() -> Option<String> {
+    no_avx2(&format!("x86-64 macOS {AVX2_FROM_MACOS} and later need"))
+}
+
+/// The reason [`without_avx2`] and [`without_avx2_from`] give, after `needs` ("x86-64 macOS 13
+/// needs"), where the host's CPU has no AVX2.
+fn no_avx2(needs: &str) -> Option<String> {
+    if has_avx2() != Some(false) {
+        return None;
+    }
+    let cpu = cpu_brand().map(|b| format!(", {b},")).unwrap_or_default();
+    Some(format!(
+        "{needs} a CPU with AVX2, and this host's CPU{cpu} has none: the system libraries are \
+         built for CPUs with AVX2 alone, so the first process cannot start, and the VM restarts \
+         over and over"
+    ))
+}
+
+/// The host CPU's brand string, as CPUID's leaves 0x80000002 to 0x80000004 give it, without the
+/// spaces and NULs around it: "13th Gen Intel(R) Core(TM) i9-13900H", "AMD Ryzen 7 7840HS w/
+/// Radeon 780M Graphics". None on a host other than x86-64, or a CPU without the leaves.
+pub fn cpu_brand() -> Option<String> {
+    #[cfg(test)]
+    if let Some(brand) = tests::BRAND.with(|b| b.borrow().clone()) {
+        return brand;
+    }
+    cpuid_brand()
+}
+
+#[cfg(target_arch = "x86_64")]
+fn cpuid_brand() -> Option<String> {
+    use std::arch::x86_64::__cpuid;
+    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+        return None;
+    }
+    let bytes: Vec<u8> = (0x8000_0002..=0x8000_0004)
+        .flat_map(|leaf| {
+            let r = __cpuid(leaf);
+            [r.eax, r.ebx, r.ecx, r.edx]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+        })
+        .collect();
+    let brand = String::from_utf8_lossy(&bytes);
+    let brand = brand.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    (!brand.is_empty()).then(|| brand.to_string())
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn cpuid_brand() -> Option<String> {
+    None
+}
+
 /// Whether a window can open for a QEMU run with `env` over this process's environment: it names
 /// a Wayland compositor or an X server. Without one, QEMU's GTK window ends QEMU as it starts,
 /// where the library's runs headless.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn has_screen(env: &BTreeMap<String, String>) -> bool {
     ["WAYLAND_DISPLAY", "DISPLAY"]
         .iter()
@@ -116,6 +375,15 @@ pub fn has_screen(env: &BTreeMap<String, String>) -> bool {
             Some(s) => !s.is_empty(),
             None => std::env::var_os(v).is_some_and(|s| !s.is_empty()),
         })
+}
+
+/// Whether a window can open for a QEMU run: on a Mac, this process's security session reaches
+/// the window server, as a signed-in user's does and an SSH login's does not
+/// ([`crate::os::session_has_graphics`]). A VM's variables name no screen there: AppKit reads
+/// neither X's nor Wayland's.
+#[cfg(target_os = "macos")]
+pub fn has_screen(_env: &BTreeMap<String, String>) -> bool {
+    crate::os::session_has_graphics()
 }
 
 /// Whether a window can open for a QEMU run: on Windows, this process's window station is the
@@ -155,8 +423,7 @@ pub enum Profile {
 impl Profile {
     pub fn supported_on(host: Host) -> &'static [Profile] {
         match (host.os, host.arch) {
-            (Os::Linux, Arch::X86_64) => &[Profile::Q35X86_64, Profile::VmappleArm64],
-            (Os::Windows, Arch::X86_64) => &[Profile::Q35X86_64],
+            (Os::Linux | Os::Windows, Arch::X86_64) => &[Profile::Q35X86_64, Profile::VmappleArm64],
             (Os::Mac | Os::Linux, Arch::Aarch64) => &[Profile::VmappleArm64],
             _ => &[],
         }
@@ -187,6 +454,7 @@ impl Profile {
         match self {
             Profile::Q35X86_64 if cfg!(windows) => "qemu-system-x86_64.exe",
             Profile::Q35X86_64 => "qemu-system-x86_64",
+            Profile::VmappleArm64 if cfg!(windows) => "qemu-system-aarch64.exe",
             Profile::VmappleArm64 => "qemu-system-aarch64",
         }
     }
@@ -230,10 +498,10 @@ impl Profile {
 
     /// Whether QEMU takes all of the guest's RAM from the host as it starts, so a host short of
     /// memory ends a start: the x86-64 machine's memfd is allocated whole on Linux (`prealloc`,
-    /// [`crate::qemu`]'s module doc), and its section committed whole on Windows. The arm64
-    /// machine's memfd is allocated as the guest touches it.
+    /// [`crate::qemu`]'s module doc), and either machine's section committed whole on Windows.
+    /// The arm64 machine's memfd is allocated as the guest touches it.
     pub fn ram_whole_at_start(self, host: Host) -> bool {
-        self == Profile::Q35X86_64 && (self.memfd_ram(host) || self.section_ram(host))
+        self.section_ram(host) || (self == Profile::Q35X86_64 && self.memfd_ram(host))
     }
 
     /// Whether a Vulkan GPU can be chosen: the library runs on the host's Vulkan GPUs on Linux
@@ -250,8 +518,171 @@ impl fmt::Display for Profile {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// What [`cpu_brand`] answers on this test's thread, where set: [`with_cpu_brand`].
+        pub(crate) static BRAND: std::cell::RefCell<Option<Option<String>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// What [`has_avx2`] answers on this test's thread, where set: [`with_avx2`].
+        pub(crate) static AVX2: std::cell::RefCell<Option<Option<bool>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs `f` with [`has_avx2`] answering `avx2` on this thread: a fake of the CPU's features.
+    pub(crate) fn with_avx2<T>(avx2: Option<bool>, f: impl FnOnce() -> T) -> T {
+        let old = AVX2.with(|a| a.replace(Some(avx2)));
+        let out = f();
+        AVX2.with(|a| *a.borrow_mut() = old);
+        out
+    }
+
+    /// An x86-64 VM of macOS 13 or later is refused on a CPU without AVX2, naming AVX2, the CPU
+    /// and what needs it, the system libraries; macOS 12, a CPU with AVX2 and a host other than
+    /// x86-64 are not. Doctor's reason names every macOS from 13.
+    #[test]
+    fn macos_13_and_later_is_refused_on_a_cpu_without_avx2() {
+        let ivy = "Intel(R) Xeon(R) CPU E5-2697 v2 @ 2.70GHz";
+        for major in [13, 14, 15, 26] {
+            let why = with_cpu_brand(Some(ivy), || with_avx2(Some(false), || without_avx2(major)));
+            let why = why.expect("refused");
+            assert!(
+                why.starts_with(&format!("x86-64 macOS {major} needs a CPU with AVX2")),
+                "{why}"
+            );
+            assert!(
+                why.contains("system libraries are built for CPUs with AVX2 alone"),
+                "{why}"
+            );
+            let cpu = format!("this host's CPU, {ivy}, has none");
+            assert!(why.contains(&cpu), "{why}");
+        }
+        assert_eq!(with_avx2(Some(false), || without_avx2(12)), None);
+        assert_eq!(with_avx2(Some(true), || without_avx2(13)), None);
+        assert_eq!(with_avx2(None, || without_avx2(26)), None);
+        let unnamed = with_cpu_brand(None, || with_avx2(Some(false), || without_avx2(26)));
+        assert!(unnamed.unwrap().contains("this host's CPU has none"));
+        let from = with_avx2(Some(false), without_avx2_from).expect("refused");
+        assert!(
+            from.starts_with("x86-64 macOS 13 and later need a CPU with AVX2"),
+            "{from}"
+        );
+        assert_eq!(with_avx2(Some(true), without_avx2_from), None);
+    }
+
+    /// On a host whose CPU lacks AVX2 the guest's CPU names the newest model the host's CPU has
+    /// every feature of, its IBRS variant where the host has IBRS, adds each feature of
+    /// reims-ctl's own model that the host has and that model lacks, and leaves out reims-ctl's
+    /// own flags whose feature the host lacks: nothing on the line is a feature the host lacks.
+    /// A host with AVX2 keeps reims-ctl's model. The hosts are CPUs without AVX2, their features
+    /// from Intel's and AMD's lists: an Ivy Bridge-EP Xeon, a Sandy Bridge-EP Xeon, an AMD FX
+    /// (Piledriver, with no x2APIC, TSC deadline timer or IBRS), a Pentium Gold of the Coffee
+    /// Lake generation, which has no AVX, and a Core i7 of the Nehalem generation.
+    #[test]
+    fn a_host_without_avx2_gets_the_newest_model_it_is() {
+        let model = |has: &[&str]| model_without_avx2(&|f| has.contains(&f)).unwrap();
+        let flags = |m: &HostModel| m.flags.join(",");
+        let drop = |m: &HostModel| m.drop.join(",");
+        let nehalem = ["ssse3", "sse4.2", "popcnt", "rdtscp"];
+        let westmere = [&nehalem[..], &["aes", "pclmulqdq", "arat", "spec-ctrl"]].concat();
+        let sandy = [
+            &westmere[..],
+            &["avx", "xsave", "xsaveopt", "x2apic", "tsc-deadline", "pcid"],
+        ]
+        .concat();
+        let ivy_ep = [&sandy[..], &["f16c", "rdrand", "fsgsbase", "smep", "erms"]].concat();
+        let ivy = model(&ivy_ep);
+        assert_eq!(ivy.name, "IvyBridge-IBRS");
+        assert_eq!(flags(&ivy), "+pcid");
+        assert_eq!(drop(&ivy), "");
+        let sandy = model(&sandy);
+        assert_eq!(sandy.name, "SandyBridge-IBRS");
+        assert_eq!(flags(&sandy), "+pcid");
+        assert_eq!(drop(&sandy), "");
+        let fx = [
+            &nehalem[..],
+            &[
+                "aes",
+                "pclmulqdq",
+                "arat",
+                "avx",
+                "xsave",
+                "xsaveopt",
+                "f16c",
+            ],
+            &["fma", "bmi1", "abm", "3dnowprefetch"],
+        ]
+        .concat();
+        let fx = model(&fx);
+        assert_eq!(fx.name, "Westmere");
+        assert_eq!(
+            flags(&fx),
+            "+fma,+bmi1,+abm,+3dnowprefetch,+f16c,+avx,+xsave,+xsaveopt,+rdtscp"
+        );
+        assert_eq!(drop(&fx), "");
+        let pentium = [
+            &westmere[..],
+            &[
+                "x2apic",
+                "tsc-deadline",
+                "pcid",
+                "movbe",
+                "rdrand",
+                "rdseed",
+            ],
+            &[
+                "fsgsbase",
+                "smep",
+                "smap",
+                "erms",
+                "invpcid",
+                "adx",
+                "3dnowprefetch",
+            ],
+            &["xsave", "xsaveopt", "xsavec", "xgetbv1"],
+        ]
+        .concat();
+        let pentium = model(&pentium);
+        assert_eq!(pentium.name, "Westmere-IBRS");
+        assert_eq!(
+            flags(&pentium),
+            "+pcid,+movbe,+3dnowprefetch,+invpcid,+rdseed,+adx,+smap,+xsavec,+xgetbv1,\
+             +rdrand,+fsgsbase,+smep,+erms,+xsave,+xsaveopt,+rdtscp,+x2apic,+tsc-deadline"
+        );
+        assert_eq!(drop(&pentium), "+avx");
+        let nehalem = model(&nehalem);
+        assert_eq!(nehalem.name, "Nehalem");
+        assert_eq!(flags(&nehalem), "+rdtscp");
+        assert_eq!(drop(&nehalem), "+avx,+aes,+xsave,+xsaveopt");
+        let haswell = [&ivy_ep[..], &["avx2", "fma", "bmi1", "bmi2", "movbe"]].concat();
+        assert_eq!(model_without_avx2(&|f| haswell.contains(&f)), None);
+    }
+
+    /// Runs `f` with [`cpu_brand`] answering `brand` on this thread.
+    pub(crate) fn with_cpu_brand<T>(brand: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let old = BRAND.with(|b| b.replace(Some(brand.map(String::from))));
+        let out = f();
+        BRAND.with(|b| *b.borrow_mut() = old);
+        out
+    }
+
+    /// The brand string is CPUID's, with the padding Intel's older CPUs put before it gone; a
+    /// host other than x86-64 has none.
+    #[test]
+    fn the_cpu_brand_is_cpuids_trimmed() {
+        let brand = cpuid_brand();
+        if cfg!(target_arch = "x86_64") {
+            let b = brand.expect("an x86-64 CPU names itself");
+            assert_eq!(b, b.trim(), "{b:?}");
+            assert!(!b.contains('\0'), "{b:?}");
+        } else {
+            assert_eq!(brand, None);
+        }
+    }
 
     /// Linux on x86-64 runs x86-64 guests on KVM in memfd RAM, and arm64 guests on vmapple under
     /// TCG; an arm64 Mac and arm64 Linux run arm64 guests on vmapple, under HVF and KVM; an Intel
@@ -307,7 +738,14 @@ mod tests {
         assert_eq!(arm.accel_arg(arm_linux), "kvm");
         assert!(arm.memfd_ram(arm_linux) && arm.gpu_choice(arm_linux));
         assert!(arm.describe(arm_linux).ends_with("KVM)"));
-        assert_eq!(arm.qemu_binary(), "qemu-system-aarch64");
+        assert_eq!(
+            arm.qemu_binary(),
+            if cfg!(windows) {
+                "qemu-system-aarch64.exe"
+            } else {
+                "qemu-system-aarch64"
+            }
+        );
         for (os, arch) in [
             (Os::Mac, Arch::X86_64),
             (Os::Windows, Arch::Aarch64),
@@ -317,8 +755,8 @@ mod tests {
         }
     }
 
-    /// Windows on x86-64 runs x86-64 guests on WHPX, in RAM of a shared section rather than a
-    /// memfd, with a Vulkan GPU to choose.
+    /// Windows on x86-64 runs x86-64 guests on WHPX and arm64 guests under TCG, each in RAM of a
+    /// shared section rather than a memfd, with a Vulkan GPU to choose.
     #[test]
     fn windows_on_x86_64_runs_vms_on_whpx() {
         let windows = Host {
@@ -326,16 +764,24 @@ mod tests {
             arch: Arch::X86_64,
         };
         let q35 = Profile::Q35X86_64;
-        assert_eq!(Profile::supported_on(windows), [q35]);
+        let arm = Profile::VmappleArm64;
+        assert_eq!(Profile::supported_on(windows), [q35, arm]);
+        assert_eq!(windows.default_profile(), Some(q35));
         assert_eq!(q35.accel(windows), "whpx");
         assert!(q35.section_ram(windows) && !q35.memfd_ram(windows));
         assert!(q35.ram_whole_at_start(windows));
         assert!(q35.gpu_choice(windows));
         assert!(q35.describe(windows).ends_with("WHPX)"));
+        assert_eq!(arm.accel(windows), "tcg");
+        assert_eq!(arm.accel_arg(windows), "tcg,thread=multi");
+        assert!(arm.section_ram(windows) && !arm.memfd_ram(windows));
+        assert!(arm.ram_whole_at_start(windows));
+        assert!(arm.gpu_choice(windows));
+        assert!(arm.describe(windows).ends_with("emulated by TCG)"));
         assert_eq!(windows.to_string(), "Windows on x86-64");
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn a_vms_environment_decides_its_screen_over_this_process() {
         let env = |v: &str| {
@@ -343,5 +789,22 @@ mod tests {
         };
         assert!(has_screen(&env(":0")));
         assert!(!has_screen(&env("")));
+    }
+
+    /// On a Mac a window opens on the window server of this process's security session, which a
+    /// signed-in user's session reaches and an SSH login's does not: X's and Wayland's variables,
+    /// which AppKit reads none of, decide nothing there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_has_a_screen_by_its_session_not_by_x_or_wayland() {
+        let env = |v: &str| {
+            BTreeMap::from(["WAYLAND_DISPLAY", "DISPLAY"].map(|k| (k.to_string(), v.to_string())))
+        };
+        assert_eq!(has_screen(&env(":0")), has_screen(&env("")));
+        assert_eq!(has_screen(&env("")), has_screen(&BTreeMap::new()));
+        assert_eq!(
+            has_screen(&BTreeMap::new()),
+            crate::os::session_has_graphics()
+        );
     }
 }

@@ -70,6 +70,13 @@ LICENSE                     the license, and LICENSES/ its texts (README.md, Lic
 
 - **`cargo xtask check`** runs the lints, rustfmt, clippy and every unit test. Run it once before a
   branch that changes code merges.
+- **`make check-ctl`** runs reims-ctl's checks, which `cargo xtask check` does not reach:
+  rustfmt, clippy, clippy for x86-64 Windows (`x86_64-pc-windows-gnullvm`) and the tests, in each
+  of reims-ctl's two workspaces, `crates/reims-ctl` and `crates/reims-restore` (with reims-apfs),
+  each by its own manifest, never through the library's workspace. The Windows clippy needs
+  MinGW's `x86_64-w64-mingw32-gcc` and `-ar` on the PATH (on a Mac, Homebrew's `mingw-w64`), for
+  the C ring's build script compiles; where they are missing, the target says so and fails. Run it
+  once before a branch that changes either workspace merges.
 - **Unit tests** sit beside the code. A test of the Vulkan platform runs on an rt device of the
   host's GPU ([testing.md](testing.md)).
 - **VM boots** are the only check of what a guest's frameworks choose and of QEMU's side of the C
@@ -92,6 +99,62 @@ LICENSE                     the license, and LICENSES/ its texts (README.md, Lic
 
 A change that means to alter behaviour changes the tests that hold it in the same commit, so the
 diff shows exactly what changed for the guest and the host.
+
+## CI
+
+GitHub runs `.github/workflows/ci.yml` on each push to `development` and `master`, on pull
+requests, and by hand. Its runners have no GPU, so it runs the checks that need neither a GPU nor a
+guest. It is a check beside the lab's, not the gate for a merge (AGENTS.md, "Checking a change").
+GitHub runs nothing for a push whose last commit's message holds `[ci skip]`, as docs-only commits'
+do. A new run of a pull request, or one started by hand on another branch, cancels that ref's run
+in progress; on `development` and `master` a new run waits for the one in progress to end.
+
+| job | what it runs |
+|---|---|
+| Linux, cargo xtask check | `cargo xtask check`, its tests under nextest's `ci` profile (below) |
+| Linux, make check-ctl | `make check-ctl`, with Ubuntu's MinGW for the Windows clippy |
+| Linux, rustdoc | `cargo doc --document-private-items` with `-D warnings`, for Linux and for `x86_64-pc-windows-gnullvm` |
+| Linux, QEMU and its unit tests | `make qemu`, then the fork's unit tests and qtests the lab runs for it (`test-cutils`, `test-dsound-ring`, `test-audio-rate`, `test-whpx-mmio`, `test-reims-pointer`, `virtio-pci-caps-test`, `usb-hcd-xhci-test`) in that build |
+| Linux, device tests on lavapipe | the tests the `ci` profile leaves out, on Mesa's lavapipe in metal2vulkan's lavapipe image at the commit `Cargo.toml` pins, to which the job adds gcc and git from the image's own Arch Linux Archive date: every one but the tests `.github/lavapipe-expected-failures` names, each under its reason, must pass, and each of those must fail |
+| macOS, cargo xtask check --lints | every step of `cargo xtask check` but the tests, clippy for Linux among them |
+| macOS, cargo xtask check --tests | the check's tests, core's tests as `x86_64-apple-darwin` under Rosetta among them |
+| macOS, make check-ctl | `make check-ctl`, with Homebrew's `mingw-w64` |
+| macOS, rustdoc | `cargo doc --all-features --document-private-items` with `-D warnings` |
+| macOS, guest tests | `make -C guest test` on the `xcode-27` image, with its Xcode 27.2 and Metal compiler |
+| Windows, clippy and tests | in MSYS2's CLANG64 with the pinned nightly's `x86_64-pc-windows-gnullvm` host toolchain: clippy with every feature and with the tested features, and the tests of `reims-vgpu-graphics`, `reims-vgpu-vulkan`, `reims-vgpu-window`, `reims-vgpu` and `reims-vgpu-c` with the tested features |
+| Windows, make check-ctl | `make check-ctl` in CLANG64 |
+
+The tests run under nextest's `ci` profile (`.config/nextest.toml`), which the workflow selects with
+`NEXTEST_PROFILE=ci`: every test but those that make an rt device. The lavapipe job runs those with
+the profile's filter turned over (`--profile ci --ignore-default-filter -E 'not default()'`). The
+tests `#[ignore]` keeps for a hardware host stay ignored everywhere.
+
+What stays in the lab: the tests ignored for a hardware host (VA-API, NVDEC and NVENC,
+VideoToolbox, Direct3D 11, and their streams); the device tests on real GPUs, the Windows host's
+UHD 630 among them; every guest boot, with its gates and sample counts; the video conformance
+suite; the rebuilds of the metallibs, the option ROM and the kext sets; and every timing.
+
+rust-cache keeps each job's dependencies, saved from `development` alone, so a run of any other
+branch or of a pull request builds cold. A job whose target directories hold more than 4 GiB
+(`CACHE_TARGET_MAX_GIB`) saves cargo's home alone.
+
+The first green run's times, all cold (run 47245616506, 2026-12-04), beside the lab's warm figures
+of 2026-12-03 where the lab runs the same step:
+
+| job | cold on GitHub | warm in the lab |
+|---|---|---|
+| Linux, cargo xtask check | 9 min 1 s | lints 72-108 s, build 210 s |
+| Linux, make check-ctl | 5 min 22 s | 76 s |
+| Linux, rustdoc | 3 min 25 s | |
+| Linux, QEMU and its unit tests | 16 min 26 s | the fork's tests 249 s |
+| Linux, device tests on lavapipe | 5 min 43 s | |
+| macOS, cargo xtask check --lints | 9 min 53 s | Mac build 92 s |
+| macOS, cargo xtask check --tests | 15 min 14 s | |
+| macOS, make check-ctl | 6 min 13 s | 107 s |
+| macOS, rustdoc | 4 min 43 s | |
+| macOS, guest tests | 8 min 56 s | |
+| Windows, clippy and tests | 7 min 24 s | the mini's cold base build 560 s on 6 cores |
+| Windows, make check-ctl | 8 min 4 s | |
 
 ## The Rust library
 
@@ -121,6 +184,7 @@ Run from the repository root. `cargo xtask` is an alias for `cargo run --package
 cargo build --workspace
 cargo nextest run --workspace
 cargo xtask check          # the lints, rustfmt, clippy and every test; run it once before a merge
+make check-ctl             # reims-ctl's and reims-restore's checks, in their own workspaces
 cargo xtask dist           # target/dist-vulkan: the library, its header and reims-vgpu.pc,
                            # for a host that links it through pkg-config
 cargo xtask metallibs      # on a Mac: the Vulkan platform's metallibs and their record
@@ -132,7 +196,7 @@ cargo xtask metallibs      # on a Mac: the Vulkan platform's metallibs and their
 | `header [--check]` | `include/reims_vgpu.h` from cbindgen; `--check` fails when the committed header drifts from cbindgen's output |
 | `dist` | the library as a plain library, below |
 | `metallibs` | the Vulkan platform's metallibs and their record, `metallibs.toml`, compiled on a Mac into `crates/reims-vgpu-vulkan/metallibs`, which a build elsewhere takes them from |
-| `check` | `testkit`, `header --check`, the records of the prebuilt option ROM and kext set, rustfmt, clippy and the tests ([architecture.md](architecture.md) 13.1); `--no-cargo` skips the cargo steps |
+| `check` | `testkit`, `header --check`, the records of the prebuilt option ROM and kext set, rustfmt, clippy and the tests ([architecture.md](architecture.md) 13.1); `--no-cargo` skips the cargo steps, `--lints` runs every step but the tests, and `--tests` the tests alone |
 
 `cargo xtask check` tests with every feature but `reims-vgpu-c/vulkan`, which puts the C API on the
 Vulkan platform, and lints with every feature too. On a Mac it also clippy-checks the Linux target,

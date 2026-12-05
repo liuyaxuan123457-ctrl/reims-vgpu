@@ -53,8 +53,7 @@ impl Kext {
 }
 
 // What build.rs embeds: the sets, `SET` and `SET_ARM64E`, each None where the checkout it was
-// built from had none, and `AMBROSIA_MODULE`, None where clang could not build it; for Windows,
-// neither `SET_ARM64E` nor `AMBROSIA_MODULE`.
+// built from had none, and `AMBROSIA_MODULE`, None where clang could not build it.
 include!(concat!(env!("OUT_DIR"), "/set.rs"));
 
 /// The config.plist of the device's bundle for Ambrosia, `firmware/ambrosia/config.plist`: it
@@ -381,8 +380,12 @@ fn newc_member(out: &mut Vec<u8>, ino: u32, mode: u32, path: &str, data: &[u8]) 
     Ok(())
 }
 
-/// The bundles of the guest's kexts, written there if they are not, in the set's order.
+/// The bundles of the guest's kexts, written there if they are not, in the set's order; for
+/// every OpenCore image reims-util makes with them. Refused where this reims-ctl was updated
+/// since it started: the image would hold this build's kexts, which don't match the installed
+/// QEMU ([`crate::update::refuse_replaced`]).
 pub fn guest_kexts() -> Result<Vec<PathBuf>> {
+    crate::update::refuse_replaced()?;
     kexts_in(&dir(), set()?)
 }
 
@@ -402,17 +405,6 @@ fn hash<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
     format!("{h:016x}")
 }
 
-/// A name for a file or directory written beside its place, apart from every other writer's.
-fn beside(place: &Path) -> PathBuf {
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let mut name = place.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}-{t}.tmp", std::process::id()));
-    place.with_file_name(name)
-}
-
 /// `rom` in `dir`, as [`rom_file`] names it.
 fn rom_in(dir: &Path, rom: &[u8]) -> Result<PathBuf> {
     file_in(dir, "ReimsGraphics", "rom", rom)
@@ -425,12 +417,7 @@ fn file_in(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf> {
         return Ok(file);
     }
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let tmp = beside(&file);
-    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &file));
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("write {}", file.display()));
-    }
+    crate::record::replace(&file, bytes).with_context(|| format!("write {}", file.display()))?;
     Ok(file)
 }
 
@@ -457,7 +444,7 @@ fn kexts_in(dir: &Path, set: &[Kext]) -> Result<Vec<PathBuf>> {
     if whole(&place) {
         return Ok(bundles(&place));
     }
-    let tmp = beside(&place);
+    let tmp = crate::record::beside(&place);
     let write = || -> std::io::Result<()> {
         for k in set {
             for (p, b) in k.files {
@@ -475,7 +462,7 @@ fn kexts_in(dir: &Path, set: &[Kext]) -> Result<Vec<PathBuf>> {
     // One that is not whole, left by an earlier write that stopped, goes aside first; one a writer
     // at once with this one renamed into place first is whole, and stays.
     if place.exists() && !whole(&place) {
-        let old = beside(&place);
+        let old = crate::record::beside(&place);
         if std::fs::rename(&place, &old).is_ok() {
             let _ = std::fs::remove_dir_all(&old);
         }
@@ -834,18 +821,17 @@ mod tests {
         );
     }
 
-    /// A reims-ctl for Windows, which runs no arm64 VM, carries neither the arm64 set nor the
-    /// module (build.rs).
-    #[cfg(windows)]
+    /// Every reims-ctl carries the arm64 guest's set, Windows' among them (build.rs): a checkout
+    /// without guest/prebuilt-arm64e fails here.
     #[test]
-    fn a_reims_ctl_for_windows_carries_no_arm64_guest() {
-        assert!(super::SET_ARM64E.is_none());
-        assert!(AMBROSIA_MODULE.is_none());
+    fn the_arm64_set_is_carried() {
+        let set = super::SET_ARM64E.expect("guest/prebuilt-arm64e/set.toml");
+        assert!(!set.is_empty());
     }
 
     /// The module build.rs built is an aarch64 ELF static PIE, the module format Ambrosia loads:
-    /// a checkout whose clang can't build it fails here, not at an arm64 VM's start.
-    #[cfg(not(windows))]
+    /// a checkout whose clang can't build it fails here, not at an arm64 VM's start, on every host
+    /// reims-ctl builds on, Windows among them.
     #[test]
     fn the_module_is_built() {
         let elf = AMBROSIA_MODULE.expect(

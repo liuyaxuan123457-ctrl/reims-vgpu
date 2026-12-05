@@ -59,6 +59,8 @@ use metal2vulkan_runtime as rt;
 use crate::core::platform::types::NsErrorText;
 use crate::core::sync::Mutex;
 
+use super::diag::FunctionName;
+
 /// The domain of the `NSError` a refused creator with an `error:` out-parameter answers
 /// ([`refused_error`]).
 pub const RT_DOMAIN: &str = "metal2vulkan-runtime";
@@ -83,9 +85,9 @@ pub enum Unbuilt {
     /// (`newRenderPipelineStateWithMeshDescriptor:options:reflection:error:`): rt has none. Each
     /// answers nil and an `NSError`.
     MeshPipeline,
-    /// Render commands rt has no form of: indexed patch draws, mesh draws, tile dispatches,
-    /// resolve textures, the private settings of other than Metal's default rt has none of, and a
-    /// line width other than 1, at which rt draws no line (`super::render`). Each encodes nothing.
+    /// Render commands rt has no form of: mesh draws, tile dispatches, resolve textures, the
+    /// private settings of other than Metal's default rt has none of, and a line width other than
+    /// 1, at which rt draws no line (`super::render`). Each encodes nothing.
     RenderCommand,
     /// Compute commands rt has no form of: an indirect `dispatchThreads`
     /// (`dispatchThreadsWithIndirectBuffer:indirectBufferOffset:`). It encodes nothing.
@@ -183,7 +185,7 @@ impl Unbuilt {
             Unbuilt::SharedTexture => "a shared texture",
             Unbuilt::Heap => "a sparse heap",
             Unbuilt::MeshPipeline => "a mesh render pipeline state",
-            Unbuilt::RenderCommand => "an indexed patch, mesh or tile draw, resolve or GL setting",
+            Unbuilt::RenderCommand => "a mesh or tile draw, resolve or GL setting",
             Unbuilt::ComputeCommand => "an indirect dispatchThreads",
             Unbuilt::Predication => "command predication",
             Unbuilt::Protection => "a command buffer's protection options",
@@ -292,9 +294,10 @@ pub enum RtRefusal {
     Refused,
     /// A call rt refuses on a rule of its own, not Metal's (`Error::Refused` of rt's own basis,
     /// [`RtRefusal::of_basis`]), such as a texture buffer not over a buffer its consumer places
-    /// (`Refusal::TextureBufferNotOverBuffer`), which the device's texture buffer no longer
-    /// reaches, made over a buffer of the platform's own (`super::texture`'s
-    /// `make_texture_buffer`), or an indirect argument offset that leaves the buffer fewer bytes
+    /// (`Refusal::TextureBufferNotOverBuffer`), which neither the device's texture buffer nor a
+    /// heap's reaches, made over a buffer of the platform's own or of the heap's bytes
+    /// (`super::texture`'s `make_texture_buffer_in`), or an indirect argument offset that leaves
+    /// the buffer fewer bytes
     /// than the arguments' (`Refusal::IndirectArgumentsPastEnd`).
     Ours,
     /// One of the device's or rt's fixed limits (`Error::Limit`).
@@ -503,6 +506,9 @@ impl std::fmt::Display for Said<'_> {
                     "the translator refused the feature {:?}, needing {:?}",
                     u.feature, u.needs
                 )?;
+                if let Some(cause) = u.cause {
+                    write!(f, ", cause {cause}")?;
+                }
                 match (u.location.as_ref()).and_then(|l| l.attachment()) {
                     Some(at) => write!(f, ", at the {at}"),
                     None => Ok(()),
@@ -517,6 +523,42 @@ impl std::fmt::Display for Said<'_> {
             }
             error => write!(f, "{error}"),
         }
+    }
+}
+
+/// The class of rt's `error`, without its values: the kind of a line that says it
+/// (`core::logging`'s `KIND`). Its name in the boot diagnostics, where they name it
+/// (`super::diag::refusal_name`: `Refused-MipmapFormat`, `Limit-TextureSize`, `TextureFormat`,
+/// `Translation-Lowering`), which holds no pixel format, number or place of the error's; a failed
+/// Vulkan call's call and result (`Vulkan-vkAllocateMemory-ERROR_OUT_OF_DEVICE_MEMORY`); and any
+/// other error's variant (`Quiesced`, `Loader`, `Fd`), with no text of the loader's or the host's.
+/// The logger's own class of a cause's text ends at its first digit, quote or `;`, so it sees no
+/// number, but rt's text can carry a value before one: `no texture of BGRA8Unorm` and `no texture
+/// of Depth32Float` are two classes of that text, and one of this.
+pub fn class(error: &rt::Error) -> String {
+    if let Some(name) = super::diag::refusal_name(error) {
+        return name;
+    }
+    match error {
+        rt::Error::Vulkan { call, result } => format!("Vulkan-{call}-{result:?}"),
+        error => super::diag::variant(&format!("{error:?}")).to_owned(),
+    }
+}
+
+/// rt's `error` for a line whose kind is the text it is said in (`core::logging`'s `KIND`): its
+/// [`class`], then `; ` and the error as [`said`] gives it. The logger's class of a cause's text
+/// ends at its first `;`, so the line's kind is the error's class alone, and the line still says
+/// its values.
+pub fn classed(error: &rt::Error) -> Classed<'_> {
+    Classed(error)
+}
+
+/// rt's error as [`classed`] gives it.
+pub struct Classed<'a>(&'a rt::Error);
+
+impl std::fmt::Display for Classed<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}; {}", class(self.0), said(self.0))
     }
 }
 
@@ -597,9 +639,9 @@ fn kind_line(sel: &str, kind: RtRefusal, why: &dyn std::fmt::Display) -> String 
 }
 
 /// The functions a refusal's site names on the first line of each kind it writes, each by its
-/// role in what runs it (`kernel`, `vertex`, `fragment`; `object` and `mesh` of a mesh state)
-/// ([`naming_functions`]).
-pub type Named = Vec<(&'static str, metal2vulkan::library::Function)>;
+/// role in what runs it (`kernel`, `vertex`, `fragment`; `object` and `mesh` of a mesh state) and
+/// its name ([`FunctionName`]) ([`naming_functions`]).
+pub type Named = Vec<(&'static str, FunctionName)>;
 
 thread_local! {
     /// The functions the first lines written on the thread name, while a site that names them
@@ -627,25 +669,48 @@ pub fn naming_functions<T>(functions: Named, refuse: impl FnOnce() -> T) -> T {
     refuse()
 }
 
-/// The function of a stage's `source` that [`naming_functions`] names: none of a compiled
-/// function's.
-pub fn stage_function(source: &rt::StageSource) -> Option<metal2vulkan::library::Function> {
+/// The name of the function of a stage's `source` that [`naming_functions`] names: none of a
+/// compiled function's.
+pub fn stage_function(source: &rt::StageSource) -> Option<FunctionName> {
     match source {
-        rt::StageSource::Function(f) => Some(f.function.clone()),
+        rt::StageSource::Function(f) => Some(FunctionName::of(&f.function)),
         rt::StageSource::Compiled(_) => None,
+    }
+}
+
+/// What a holder of a function keeps of the function's library (test builds only): a pipeline
+/// state of ours keeps none of a library the guest released.
+#[cfg(test)]
+pub(super) trait KeptLibrary {
+    /// The bytes of the library it keeps whole, 0 for none.
+    fn kept_library_bytes(&self) -> usize;
+}
+
+#[cfg(test)]
+impl KeptLibrary for metal2vulkan::library::Function {
+    /// A function keeps its own module, not its library.
+    fn kept_library_bytes(&self) -> usize {
+        self.bitcode().len()
+    }
+}
+
+#[cfg(test)]
+impl KeptLibrary for FunctionName {
+    /// A function's name keeps none of its library: 8 bytes of its hash, its index and its name.
+    fn kept_library_bytes(&self) -> usize {
+        0
     }
 }
 
 /// The tail of a first line of the functions [`naming_functions`] names on this thread: `; ` and
 /// each one's role and name as the boot diagnostics name a refused state's functions
-/// (`super::diag::function_name`: its library's file, `<its SHA-256's first 16 hex
-/// digits>.metallib`, its index and its name), split by `, `; nothing where none is named.
+/// ([`FunctionName`]: its library's file, `<its SHA-256's first 16 hex digits>.metallib`, its
+/// index and its name), split by `, `; nothing where none is named.
 fn named() -> String {
     NAMING.with(|n| {
         let mut out = String::new();
-        for (at, (role, function)) in n.borrow().iter().enumerate() {
+        for (at, (role, name)) in n.borrow().iter().enumerate() {
             let split = if at == 0 { "; " } else { ", " };
-            let name = super::diag::function_name(function);
             let _ = write!(out, "{split}{role} {name}");
         }
         out
@@ -658,7 +723,7 @@ fn named() -> String {
 pub(super) fn named_keys() -> Vec<super::diag::KeyFunction> {
     NAMING.with(|n| {
         (n.borrow().iter())
-            .map(|(role, function)| super::diag::KeyFunction::of(role, function))
+            .map(|(role, name)| super::diag::KeyFunction::of(role, name))
             .collect()
     })
 }
@@ -922,6 +987,46 @@ mod tests {
         crate::answer::refusing_as(making, || refused_again(RtRefusal::Quiesced));
         assert_eq!(counted(making), ours + 2);
         assert!(counted(code) >= made + 2, "{code}");
+    }
+
+    /// rt's error's class holds none of its values: two errors of one class that differ by a
+    /// pixel format, which the logger's class of their text tells apart, are one class, and so is
+    /// the logger's class of each as [`classed`] says it; a failed Vulkan call's two results are
+    /// two classes
+    #[test]
+    fn an_rt_error_s_class_holds_none_of_its_values() {
+        use crate::core::logging;
+        use ash::vk::Result as VkResult;
+
+        let format = |pixel_format| rt::Error::Unsupported(rt::Gap::TextureFormat { pixel_format });
+        let (a, b) = (
+            format(rt::PixelFormat::BGRA8Unorm),
+            format(rt::PixelFormat::Depth32Float),
+        );
+        assert_ne!(
+            logging::class(&a.to_string()),
+            logging::class(&b.to_string())
+        );
+        assert_eq!(class(&a), "TextureFormat");
+        assert_eq!(class(&b), "TextureFormat");
+        for error in [&a, &b] {
+            let text = classed(error).to_string();
+            assert_eq!(logging::class(&text), "TextureFormat", "{text}");
+            assert!(text.ends_with(&said(error).to_string()), "{text}");
+        }
+        let vulkan = |result| rt::Error::Vulkan {
+            call: "vkAllocateMemory",
+            result,
+        };
+        assert_eq!(
+            class(&vulkan(VkResult::ERROR_OUT_OF_DEVICE_MEMORY)),
+            "Vulkan-vkAllocateMemory-ERROR_OUT_OF_DEVICE_MEMORY"
+        );
+        assert_ne!(
+            class(&vulkan(VkResult::ERROR_OUT_OF_DEVICE_MEMORY)),
+            class(&vulkan(VkResult::ERROR_DEVICE_LOST))
+        );
+        assert_eq!(class(&rt::Error::Quiesced), "Quiesced");
     }
 
     /// rt's refusal of a texture for its format is counted under the format's own code, each
@@ -1409,7 +1514,7 @@ mod tests {
                 .collect();
             let function = library.function(name).expect("the function");
             let said = format!("{hash}.metallib #{} {name}", function.index());
-            (function, said)
+            (FunctionName::of(&function), said)
         };
         let (kernel, kernel_said) = function(ADD, "add_one");
         let (vertex, vertex_said) = function(SMALL, "render_small");

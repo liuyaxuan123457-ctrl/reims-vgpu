@@ -60,6 +60,25 @@ pub fn local_now() -> super::LocalTime {
     }
 }
 
+/// Whether this process's security session reaches the window server, where a window can open:
+/// a signed-in user's session does, and an SSH login's does not. Security's `SessionGetInfo` for
+/// the caller's session, its `sessionHasGraphicAccess` bit (the SDK's AuthSession.h).
+#[cfg(target_os = "macos")]
+pub fn session_has_graphics() -> bool {
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SessionGetInfo(session: u32, session_id: *mut u32, attributes: *mut u32) -> i32;
+    }
+    /// `callerSecuritySession`: the session of the process that asks.
+    const CALLER_SESSION: u32 = u32::MAX;
+    /// `sessionHasGraphicAccess`.
+    const GRAPHIC_ACCESS: u32 = 0x0010;
+    let (mut id, mut attributes) = (0u32, 0u32);
+    // SAFETY: both pointers are to locals, which the call writes.
+    let status = unsafe { SessionGetInfo(CALLER_SESSION, &mut id, &mut attributes) };
+    status == 0 && attributes & GRAPHIC_ACCESS != 0
+}
+
 /// The host's RAM in MiB, where the host says.
 #[cfg(target_os = "macos")]
 pub fn memory_mib() -> Option<u64> {
@@ -117,15 +136,22 @@ pub fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+/// What tells the file `m` describes, at `_path`, from another put there since: its device and
+/// inode, which a new file has its own of.
+pub fn file_id(_path: &Path, m: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((m.dev(), m.ino()))
+}
+
 /// The group that owns the file `m` describes.
 pub fn gid(m: &std::fs::Metadata) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     Some(m.gid())
 }
 
-/// When the inode of the file `m` describes last changed (its ctime): any write to the file, or
-/// change of its times, sets it to the present, and no program can set it otherwise.
-pub fn changed(m: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+/// When the inode of the file `m` describes, at `_path`, last changed (its ctime): any write to
+/// the file, or change of its times, sets it to the present, and no program can set it otherwise.
+pub fn changed(_path: &Path, m: &std::fs::Metadata) -> Option<std::time::SystemTime> {
     use std::os::unix::fs::MetadataExt;
     let secs = u64::try_from(m.ctime()).ok()?;
     let nanos = u32::try_from(m.ctime_nsec()).ok()?;
@@ -421,6 +447,105 @@ pub fn read_terminal(buf: &mut [u8], timeout: std::time::Duration) -> io::Result
 pub fn allocated(m: &std::fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt as _;
     m.blocks() * 512
+}
+
+/// The bytes of the file at `p` that no other file shares, as the file system counts its
+/// reflinks: the extents FIEMAP does not mark shared, as btrfs and XFS mark them (on a file
+/// system that makes no reflinks, all of them); None where it answers no FIEMAP (tmpfs).
+#[cfg(target_os = "linux")]
+pub fn private_bytes(p: &Path) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    /// struct fiemap and struct fiemap_extent (linux/fiemap.h).
+    #[repr(C)]
+    struct Fiemap {
+        start: u64,
+        length: u64,
+        flags: u32,
+        mapped: u32,
+        count: u32,
+        reserved: u32,
+        extents: [Extent; 256],
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Extent {
+        logical: u64,
+        physical: u64,
+        length: u64,
+        reserved64: [u64; 2],
+        flags: u32,
+        reserved: [u32; 3],
+    }
+    /// _IOWR('f', 11, struct fiemap), the header of 32 bytes.
+    const FS_IOC_FIEMAP: u64 = 0xc020_660b;
+    const FIEMAP_FLAG_SYNC: u32 = 1;
+    const FIEMAP_EXTENT_LAST: u32 = 1;
+    const FIEMAP_EXTENT_SHARED: u32 = 0x2000;
+    let f = std::fs::File::open(p).ok()?;
+    let mut private = 0;
+    let mut at = 0u64;
+    loop {
+        // SAFETY: all zeros is a valid Fiemap.
+        let mut m: Box<Fiemap> = Box::new(unsafe { std::mem::zeroed() });
+        m.start = at;
+        m.length = u64::MAX - at;
+        m.flags = FIEMAP_FLAG_SYNC;
+        m.count = m.extents.len() as u32;
+        // SAFETY: m is a struct fiemap with room for `count` extents, alive for the call.
+        if unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_FIEMAP as _, &mut *m as *mut Fiemap) } != 0 {
+            return None;
+        }
+        let got = &m.extents[..(m.mapped as usize).min(m.extents.len())];
+        for e in got {
+            if e.flags & FIEMAP_EXTENT_SHARED == 0 {
+                private += e.length;
+            }
+        }
+        match got.last() {
+            Some(e) if e.flags & FIEMAP_EXTENT_LAST == 0 => at = e.logical + e.length,
+            _ => return Some(private),
+        }
+    }
+}
+
+/// The bytes of the file at `p` that no other file shares, as APFS counts its clones: its private
+/// size (getattrlist's ATTR_CMNEXT_PRIVATESIZE); None where the file system answers none.
+#[cfg(target_os = "macos")]
+pub fn private_bytes(p: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    #[repr(C, packed(4))]
+    struct Answer {
+        length: u32,
+        returned: libc::attribute_set_t,
+        private: libc::off_t,
+    }
+    let path = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    let mut list = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: libc::ATTR_CMNEXT_PRIVATESIZE,
+    };
+    // SAFETY: all zeros is a valid Answer.
+    let mut a: Answer = unsafe { std::mem::zeroed() };
+    // SAFETY: path is NUL-terminated, and list and a are alive for the call, a of its size.
+    let r = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            (&mut list as *mut libc::attrlist).cast(),
+            (&mut a as *mut Answer).cast(),
+            std::mem::size_of::<Answer>(),
+            libc::FSOPT_ATTR_CMN_EXTENDED,
+        )
+    };
+    let returned = { a.returned };
+    let private = { a.private };
+    (r == 0 && returned.forkattr & libc::ATTR_CMNEXT_PRIVATESIZE != 0)
+        .then(|| u64::try_from(private).ok())
+        .flatten()
 }
 
 /// Whether `a` and `b`, which exist, are on one file system: the same device.

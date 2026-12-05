@@ -5,18 +5,34 @@
 //! each event it receives, and the application calls [`InputState::app_send_event`] for the key
 //! window's events before AppKit dispatches them. It reads each event's values (every send
 //! through the message layer, `reims_vgpu_vulkan::os::msg`), decides with the crate's pure logic
-//! ([`crate::keys`], [`crate::capture`], [`crate::scroll`], [`crate::geometry`],
+//! ([`crate::keys`], [`crate::grab`], [`crate::scroll`], [`crate::geometry`],
 //! [`crate::keymap`]) in an [`InputLogic`] that takes plain values, and calls the host's
 //! callbacks, taken from the [`Window`] at each event: after the window's end there are none,
 //! and nothing is sent.
 //!
 //! What the guest gets:
-//! - **The pointer** once the guest has a mode, at the guest pixel under the host's pointer,
-//!   held at the image's nearest edge outside it. A click in the image captures the keyboard and
-//!   the pointer; the click that makes the window key is not sent. A click outside the image,
+//! - **The pointer** once the guest has a mode, at the guest pixel under the host's pointer, over
+//!   the image alone; outside it only in a drag, held at the image's nearest edge
+//!   ([`grab::pointer_outside_image`]), so a drag that leaves the image ends in the guest; AppKit
+//!   keeps sending the drag's moves to the view meanwhile. A click in the image is sent, the one
+//!   that makes the window key too (the view takes the first mouse). A click outside the image,
 //!   and one of a button past the guest tablet's five, is not sent and starts nothing. A
-//!   button's release is sent wherever it happens, so a drag that leaves the image ends in the
-//!   guest; AppKit keeps sending the drag's moves to the view meanwhile.
+//!   button's release is sent wherever it happens. Nothing holds the host's pointer but a game's
+//!   lock and a drag gone on onto another display, below: it goes where the person moves it, and
+//!   the window can always be resized.
+//! - **A drag onto another display**, where the host gives the guest's desktop
+//!   ([`crate::PointerBeyond`]): a drag moving toward an edge of the image where the guest placed
+//!   another display, within reach of it, goes on past it ([`crate::beyond`], as on Linux and
+//!   Windows): the window holds the host's pointer still
+//!   (`CGAssociateMouseAndMouseCursorPosition(false)`, which the view applies) and hides its
+//!   cursor, and the drag events' deltas (the window's points, as the host accelerates them) and
+//!   its buttons go to the desktop, which moves the guest's cursor over whichever display they
+//!   reach, through that display's window. Back over the window's display, out of reach of the
+//!   edge, the pointer is the window's again, let go over the guest's cursor
+//!   (`CGWarpMouseCursorPosition`). The drag's last button up while away lets the pointer go, and
+//!   the window of the display the guest's cursor is on puts it over the cursor
+//!   ([`put_pointer`]). The release chord, ⌃⌥⌘, losing the keyboard and closing let it go where
+//!   it was held. Neither call asks the person for a permission.
 //! - **The wheel** over the image, once the guest has a mode, after the pointer's position where
 //!   it moved: a window that is not key gets no moves, and the guest scrolls where the host's
 //!   pointer is. Where the host takes smooth scrolling, each event goes with its phases, and a
@@ -27,48 +43,42 @@
 //! - **Keys** by position ([`crate::keymap`]), one down and one up each: the host's repeats are
 //!   dropped, since the guest repeats a held key itself. A key, or a click sent to the guest,
 //!   that AppKit reports with a modifier the window did not see change (one pressed before the
-//!   window was key) brings the guest's modifiers into line first. Uncaptured, a key with
-//!   ⌘ held is the host's (its menu); captured, every key is the guest's, and the application
-//!   takes a ⌘ key from AppKit before its menu sees it. A key-up under ⌘, which AppKit never
-//!   hands a view, is taken there too. Pressing ⌃⌥⌘ while captured lifts every key held and
-//!   releases capture.
-//! - **No stuck keys**: losing the keyboard, releasing capture and closing send an up for every
+//!   window was key) brings the guest's modifiers into line first. Every key is the guest's while
+//!   the window is key, ⌘ shortcuts included: the application takes a ⌘ key from AppKit before
+//!   its menu sees it, and a key-up under ⌘, which AppKit never hands a view, there too. The
+//!   menu stays in the pointer's reach. The system's own shortcuts (⌘Tab, ⌘Space, Mission Control,
+//!   the screenshot keys) stay the host's: only an undocumented call turns them off
+//!   (`crate::grab`).
+//! - **No stuck keys**: losing the keyboard, the release chord and closing send an up for every
 //!   key held; losing the keyboard and closing lift the buttons held too.
-//! - **With capture off** ([`crate::capture`], the VM's setting): a click in the image is sent,
-//!   but nothing is captured, and the system's hot keys, the host's pointer and the window's size
-//!   are never held; the pointer is sent over the image alone, and outside it only in a drag;
-//!   every key goes to the guest while the window is key, ⌘ shortcuts included, taken from
-//!   AppKit before its menu as while captured. A game gets the absolute pointer alone, which
-//!   stops at the image's edge.
-//! - **For games**, where the guest has its own mouse ([`crate::PointerMotion`]): captured, once
-//!   the guest's hide of its cursor on every display has outlived the hide's first move, which
-//!   the tablet takes, by the settle ([`crate::game::SETTLE_NS`]), the window holds the host's
-//!   pointer still (`CGAssociateMouseAndMouseCursorPosition(false)`, which the view applies) and
-//!   hands its unaccelerated motion (the events' `kCGEventUnacceleratedPointerMovementX` and
-//!   `Y`, else their deltas), its buttons pressed meanwhile and a mouse wheel's notches to the
-//!   guest's mouse ([`crate::game`]), until the guest shows its cursor again, where the host's
-//!   pointer is let go over it; a button comes up by the route it went down by. Releasing
-//!   capture, losing the keyboard and closing let the pointer go where it was held; releasing
-//!   capture (the release chord, Release Input) also leaves the rest of that hide to the tablet,
-//!   captured again or not, until the guest shows its cursor ([`Game::released`]).
-//!
-//! While captured, the window holds the system's hot keys off ([`super::hotkeys`]), the host's
-//! pointer over the image ([`InputState::pointer_confinement`], which the view applies), and its
-//! own size ([`InputState::window_resizable`], which the view applies too).
+//! - **For games**, where the guest has its own mouse ([`crate::PointerMotion`]): while the window
+//!   is key and the pointer is over the image, once the guest's hide of its cursor on every
+//!   display has outlived the hide's first move, which the tablet takes, by the settle
+//!   ([`crate::game::SETTLE_NS`]), the window holds the host's pointer still
+//!   (`CGAssociateMouseAndMouseCursorPosition(false)`, which the view applies) and hands its
+//!   unaccelerated motion (the events' `kCGEventUnacceleratedPointerMovementX` and `Y`, else their
+//!   deltas), its buttons pressed meanwhile and a mouse wheel's notches to the guest's mouse
+//!   ([`crate::game`]), until the guest shows its cursor again, where the host's pointer is let go
+//!   over it; a button comes up by the route it went down by. The title names the release chord,
+//!   ⌃⌥⌘, while the lock holds ([`grab::held_suffix`]): pressing it lifts every key held, lets the
+//!   pointer go where it was held, and leaves the rest of that hide to the tablet until the guest
+//!   shows its cursor ([`Game::released`]). Losing the keyboard and closing let the pointer go
+//!   where it was held too.
 
 use std::sync::Arc;
 
-use objc2_app_kit::{NSEvent, NSEventPhase, NSEventType};
+use objc2_app_kit::{NSCursor, NSEvent, NSEventPhase, NSEventType};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGError, CGEvent, CGEventField, CGWarpMouseCursorPosition};
 use reims_vgpu_vulkan::os::msg;
 
-use super::hotkeys;
-use crate::beyond::{Hold, point_of};
-use crate::capture::{Capture, HostOs, Route};
-use crate::config::{MomentumPhase, PointerMotion, ScrollEvent, ScrollPhase, WindowCallbacks};
+use crate::beyond::{Back, Beyond, Hold, point_of};
+use crate::config::{
+    MomentumPhase, PointerBeyond, PointerMotion, ScrollEvent, ScrollPhase, WindowCallbacks,
+};
 use crate::game::Game;
 use crate::geometry::{self, Rect};
+use crate::grab::{self, Grab, HostOs};
 use crate::handle::Window;
 use crate::keymap;
 use crate::keys::{FLAG_COMMAND, KeyEvent, KeyState};
@@ -102,25 +112,6 @@ pub(crate) struct ViewContext {
     pub(crate) window_is_key: bool,
     /// The guest's cursor, in its mode's pixels, where it shows over the window's display.
     pub(crate) cursor: Option<(u16, u16)>,
-}
-
-/// What the view does after an event.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Reaction {
-    /// The capture state changed: the window's title, the cursor and the pointer's hold follow.
-    pub(crate) capture_changed: bool,
-    /// The event is AppKit's too: the view passes it to `super` (a ⌘ shortcut to the menu).
-    pub(crate) pass_on: bool,
-}
-
-impl Reaction {
-    /// Capture changed when `changed`; the event is the input's.
-    fn capture(changed: bool) -> Reaction {
-        Reaction {
-            capture_changed: changed,
-            pass_on: false,
-        }
-    }
 }
 
 /// What the input sends the host, in the order it is sent.
@@ -177,13 +168,11 @@ fn guest_mode(cx: &ViewContext) -> Option<(u16, u16)> {
     cx.guest.filter(|&(width, height)| width > 0 && height > 0)
 }
 
-/// Whether the application takes a key event from AppKit (`down` a key-down, else a key-up,
-/// with `flags` its `modifierFlags`) for the guest, before AppKit dispatches it: a key-down with
-/// ⌘ while every key is the guest's (`guest_keys`: [`Capture::keys_are_the_guest_s`], while
-/// captured or with capture off), which would otherwise go to the menu; a key-up with ⌘ held,
-/// whoever has the keys, which AppKit never hands the view.
-fn app_takes(guest_keys: bool, down: bool, flags: u64) -> bool {
-    flags & FLAG_COMMAND != 0 && (guest_keys || !down)
+/// Whether the application takes a key event from AppKit (with `flags` its `modifierFlags`) for
+/// the guest, before AppKit dispatches it: one with ⌘ held, a key-down that would otherwise go
+/// to the menu, or a key-up, which AppKit never hands the view.
+fn app_takes(flags: u64) -> bool {
+    flags & FLAG_COMMAND != 0
 }
 
 /// A scroll event's `phase`. Stationary (fingers held still) is Changed.
@@ -228,8 +217,6 @@ struct InputLogic {
     /// names the same usage though `iso` changed between them (another keyboard typed on), so
     /// the guest is never left holding the down.
     downs: Vec<(u16, u16)>,
-    /// Who gets the keyboard.
-    capture: Capture,
     /// Precise scrolling's points not yet a notch.
     scroll: Scroll,
     /// Which smooth scrolling events go to the guest.
@@ -242,14 +229,19 @@ struct InputLogic {
     out: Vec<ToHost>,
     /// The guest's own mouse, where the host gives it.
     motion: Option<Arc<dyn PointerMotion>>,
-    /// Whether the captured pointer drives it.
+    /// Whether the host's pointer drives it.
     game: Game,
     /// What the view does with the host's pointer next, since it last took it.
     hold: Option<Hold>,
+    /// The guest's desktop past the image's edges, where the host gives it
+    /// ([`crate::PointerBeyond`]).
+    beyond: Option<Arc<dyn PointerBeyond>>,
+    /// Whether a drag has gone past the image's edge ([`crate::beyond`]).
+    away: Beyond,
 }
 
 impl InputLogic {
-    /// Nothing held and nothing captured, on an ISO keyboard (`iso`) or not.
+    /// Nothing held, on an ISO keyboard (`iso`) or not.
     fn new(iso: bool) -> InputLogic {
         InputLogic {
             iso,
@@ -306,52 +298,101 @@ impl InputLogic {
         self.send_keys(events);
     }
 
-    /// Lifts every button held, where the pointer was last sent.
+    /// Lifts every button held, where the pointer was last sent; gone past the edge, where the
+    /// guest's desktop has it.
     fn lift_buttons(&mut self) {
         if self.buttons == 0 {
             return;
         }
         self.buttons = 0;
+        if self.away.is_away() {
+            self.away_buttons();
+            return;
+        }
         if let Some(last) = self.last {
             self.send_pointer_at(last.at, last.mode);
         }
     }
 
+    /// The buttons changed while away: the guest's desktop sends them where the pointer is.
+    fn away_buttons(&mut self) {
+        if let Some(beyond) = self.beyond.clone() {
+            self.away.buttons(beyond.as_ref(), self.buttons);
+        }
+    }
+
+    /// The pointer came back to the window at `back`: the host's pointer is let go there, and
+    /// the guest pixel is the last sent.
+    fn came_back(&mut self, back: Back) {
+        self.hold = Some(Hold::Unlock(back.point));
+        if let Some(last) = self.last {
+            self.last = Some(PointerAt {
+                at: back.at,
+                mode: last.mode,
+                buttons: self.buttons,
+            });
+        }
+    }
+
+    /// Lets go of a drag gone past the edge, the host's pointer where it was held.
+    fn let_go_away(&mut self) {
+        let beyond = self.beyond.clone();
+        if let Some(back) = self.away.let_go(beyond.as_deref()) {
+            self.came_back(back);
+        }
+    }
+
     /// A button went down: `bit` its `BUTTON_*` bit, 0 for one past the guest tablet's five,
-    /// `flags` the event's `modifierFlags`. Driving the guest's mouse, it goes down there.
-    fn button_down(&mut self, bit: u32, flags: u64, cx: &ViewContext) -> Reaction {
+    /// `flags` the event's `modifierFlags`. Sent over the image, the click that makes the window
+    /// key too; driving the guest's mouse, it goes down there.
+    fn button_down(&mut self, bit: u32, flags: u64, cx: &ViewContext) {
         if self.game.press(self.motion.as_deref(), bit) {
-            return Reaction::default();
+            return;
+        }
+        if self.away.is_away() {
+            // A drag gone past the edge: the button goes where the pointer is.
+            if bit != 0 {
+                self.sync_modifiers(flags);
+                self.buttons |= bit;
+                self.away_buttons();
+            }
+            return;
         }
         let (Some(mode), Some(point)) = (guest_mode(cx), cx.point) else {
-            return Reaction::default();
+            return;
         };
         if bit == 0 || !geometry::contains(cx.image, point) {
-            return Reaction::default();
-        }
-        let was = self.capture.is_captured();
-        let click = self.capture.click_in_image(cx.window_is_key);
-        let reaction = Reaction::capture(self.capture.is_captured() != was);
-        if !click.forward {
-            return reaction;
+            return;
         }
         self.sync_modifiers(flags);
         self.buttons |= bit;
         self.send_pointer(point, cx.image, mode);
-        reaction
     }
 
     /// A button went up: `bit` its `BUTTON_*` bit. Sent only for a button the guest was told
     /// is down, wherever the pointer is, by the route it went down by (the guest's mouse, or the
     /// tablet, where it last was while the pointer drives the mouse).
-    fn button_up(&mut self, bit: u32, cx: &ViewContext) -> Reaction {
+    fn button_up(&mut self, bit: u32, cx: &ViewContext) {
         if self.game.release(self.motion.as_deref(), bit) {
-            return Reaction::default();
+            return;
         }
         if bit == 0 || self.buttons & bit == 0 {
-            return Reaction::default();
+            return;
         }
         self.buttons &= !bit;
+        if self.away.is_away() {
+            // Gone past the edge: up where the guest's desktop has the pointer; the last button
+            // up ends the drag there ([`Beyond::dropped`]).
+            self.away_buttons();
+            if self.buttons == 0 {
+                let beyond = self.beyond.clone();
+                if self.away.dropped(beyond.as_deref()) {
+                    self.hold = Some(Hold::Free);
+                    self.last = None;
+                }
+            }
+            return;
+        }
         match (guest_mode(cx), cx.point) {
             (Some(mode), Some(point)) if !self.game.is_on() => {
                 self.send_pointer(point, cx.image, mode);
@@ -362,38 +403,64 @@ impl InputLogic {
                 }
             }
         }
-        Reaction::default()
     }
 
-    /// The pointer moved, or dragged, by `by`, its device's unaccelerated counts. Captured,
-    /// with the guest's cursor hidden, it drives the guest's mouse ([`crate::game`]); else the
-    /// tablet goes where it is, outside the image with capture off only in a drag
-    /// ([`Capture::pointer_outside_image`]).
-    fn moved(&mut self, by: (f64, f64), cx: &ViewContext) -> Reaction {
+    /// The pointer moved, or dragged, by `by`, its device's unaccelerated counts. With the window
+    /// key and the pointer over the image, the guest's cursor hidden, it drives the guest's mouse
+    /// ([`crate::game`]); else the tablet goes where it is, outside the image only in a drag
+    /// ([`grab::pointer_outside_image`]).
+    fn moved(&mut self, by: (f64, f64), cx: &ViewContext) {
         if let Some(motion) = self.motion.clone() {
             if self.game.is_on() {
                 let cursor = cursor_point(cx);
                 if let Some(hold) = self.game.moved(motion.as_ref(), by, cursor) {
                     self.hold = Some(hold);
                 }
-                return Reaction::default();
+                return;
             }
-            if self.capture.is_captured()
+            if cx.window_is_key
                 && guest_mode(cx).is_some()
                 && let Some(point) = cx.point
+                && geometry::contains(cx.image, point)
                 && let Some(hold) = self.game.begin(motion.as_ref(), point)
             {
                 self.hold = Some(hold);
-                return Reaction::default();
+                return;
             }
         }
         if let (Some(mode), Some(point)) = (guest_mode(cx), cx.point)
             && (geometry::contains(cx.image, point)
-                || self.capture.pointer_outside_image(self.buttons != 0))
+                || grab::pointer_outside_image(self.buttons != 0))
         {
+            if self.buttons != 0
+                && let Some(beyond) = self.beyond.clone()
+                && let Some(hold) = self.away.reached(
+                    beyond.as_ref(),
+                    point,
+                    cx.image,
+                    mode,
+                    self.buttons,
+                    self.last.map(|last| last.at),
+                )
+            {
+                self.hold = Some(hold);
+                return;
+            }
             self.move_pointer(point, cx.image, mode);
         }
-        Reaction::default()
+    }
+
+    /// The pointer gone past the image's edge moved by `by`, the event's deltas: the window's
+    /// points as the host moves its pointer (accelerated), y down. The guest's desktop takes it
+    /// on, until it lands back over the window's display, away from the edge
+    /// ([`Beyond::moved`]).
+    fn moved_away(&mut self, by: (f64, f64), cx: &ViewContext) {
+        let Some(beyond) = self.beyond.clone() else {
+            return;
+        };
+        if let Some(back) = self.away.moved(beyond.as_ref(), by, cx.image, self.buttons) {
+            self.came_back(back);
+        }
     }
 
     /// The guest showed or hid its cursor: driving the guest's mouse, the pointer is the
@@ -411,20 +478,21 @@ impl InputLogic {
     fn lock_refused(&mut self) {
         if let Some(hold) = self.game.refused() {
             self.hold = Some(hold);
+            return;
         }
+        self.let_go_away();
     }
 
-    /// Capture ended (the keyboard lost, the window's end): the pointer driving the guest's mouse
-    /// is the window's again, where it was held.
+    /// The keyboard lost, or the window's end: the pointer driving the guest's mouse is the
+    /// window's again, where it was held.
     fn end_game(&mut self) {
         if let Some(hold) = self.game.end() {
             self.hold = Some(hold);
         }
     }
 
-    /// The person released capture (the release chord, Release Input): as [`Self::end_game`],
-    /// and the rest of a hide the pointer drove the guest's mouse in is the tablet's
-    /// ([`Game::released`]).
+    /// The person pressed the release chord: as [`Self::end_game`], and the rest of a hide the
+    /// pointer drove the guest's mouse in is the tablet's ([`Game::released`]).
     fn release_game(&mut self) {
         if let Some(hold) = self.game.released(self.motion.as_deref()) {
             self.hold = Some(hold);
@@ -433,13 +501,13 @@ impl InputLogic {
 
     /// The wheel or a trackpad scrolled: as smooth scrolling when `smooth` (the host takes
     /// it), else as notches.
-    fn scrolled(&mut self, input: ScrollInput, smooth: bool, cx: &ViewContext) -> Reaction {
+    fn scrolled(&mut self, input: ScrollInput, smooth: bool, cx: &ViewContext) {
         if self.game.is_on() && !input.precise {
             // A mouse's wheel, while the pointer drives the guest's mouse: its notches go there.
             let (dy, _dx) = self.scroll.feed(input);
             if dy != 0 {
                 self.game.wheel(self.motion.as_deref(), dy);
-                return Reaction::default();
+                return;
             }
         }
         let over = match (guest_mode(cx), cx.point) {
@@ -448,19 +516,24 @@ impl InputLogic {
         };
         if smooth {
             self.scrolled_smoothly(input, cx.point, over, cx.image);
-            return Reaction::default();
+            return;
         }
         let Some((point, mode)) = over else {
-            return Reaction::default();
+            return;
         };
         let (dy, dx) = self.scroll.feed(input);
+        // Gone past the edge, the guest's cursor is where the desktop has it: the pointer stays.
+        let away = self.away.is_away();
         if self.guest_scrolls((dy, dx), input) {
-            self.move_pointer(point, cx.image, mode);
+            if !away {
+                self.move_pointer(point, cx.image, mode);
+            }
         } else if dy != 0 || dx != 0 {
-            self.move_pointer(point, cx.image, mode);
+            if !away {
+                self.move_pointer(point, cx.image, mode);
+            }
             self.out.push(ToHost::Wheel { dy, dx });
         }
-        Reaction::default()
     }
 
     /// Whether the guest's own devices took the event ([`PointerMotion::scrolled`]): a precise
@@ -503,7 +576,9 @@ impl InputLogic {
         if event == ScrollEvent::default() {
             return;
         }
-        if let Some((point, mode)) = over {
+        if let Some((point, mode)) = over
+            && !self.away.is_away()
+        {
             self.move_pointer(point, image, mode);
         }
         if !self.guest_scrolls(event.notches, input) {
@@ -512,17 +587,11 @@ impl InputLogic {
     }
 
     /// A key went down (`keyDown:`).
-    fn key_down(&mut self, key: KeyInput) -> Reaction {
+    fn key_down(&mut self, key: KeyInput) {
         if key.repeat {
-            return Reaction::default();
+            return;
         }
         self.sync_modifiers(key.flags);
-        if self.capture.route(key.flags & FLAG_COMMAND != 0) == Route::Host {
-            return Reaction {
-                capture_changed: false,
-                pass_on: true,
-            };
-        }
         if let Some(usage) = keymap::usb_usage(key.keycode, self.iso) {
             let event = self.keys.key_down(usage, false);
             if event.is_some() {
@@ -531,12 +600,11 @@ impl InputLogic {
             }
             self.out.extend(event.map(ToHost::Key));
         }
-        Reaction::default()
     }
 
     /// A key went up (`keyUp:`): sent for a key the guest was told is down, as the usage it went
     /// down as ([`Self::downs`]).
-    fn key_up(&mut self, key: KeyInput) -> Reaction {
+    fn key_up(&mut self, key: KeyInput) {
         self.sync_modifiers(key.flags);
         let went_down = (self.downs.iter())
             .position(|&(keycode, _)| keycode == key.keycode)
@@ -545,25 +613,29 @@ impl InputLogic {
             let event = self.keys.key_up(usage);
             self.out.extend(event.map(ToHost::Key));
         }
-        Reaction::default()
     }
 
-    /// A modifier changed (`flagsChanged:`); ⌃⌥⌘ all held while captured releases capture.
-    fn flags_changed(&mut self, key: KeyInput) -> Reaction {
+    /// A modifier changed (`flagsChanged:`); ⌃⌥⌘ all held while a game's lock holds, or while a
+    /// drag has gone past the image's edge, is the release chord: every key held is lifted, the
+    /// lock ends ([`Self::release_game`]) and the drag is let go where the host's pointer was held
+    /// ([`Self::let_go_away`]). macOS's window holds no keyboard grab, so the chord lets go
+    /// of nothing else ([`Grab::release_chord`]).
+    fn flags_changed(&mut self, key: KeyInput) {
         let events = self.keys.flags_changed(key.keycode, key.flags);
         self.send_keys(events);
-        if !self.capture.release_chord(self.keys.held_modifiers()) {
-            return Reaction::default();
+        let held = self.game.is_on() || self.away.is_away();
+        let chord = Grab::new().release_chord(self.keys.held_modifiers(), HostOs::MacOs, held);
+        if chord {
+            self.lift_keys();
+            self.release_game();
+            self.let_go_away();
         }
-        self.lift_keys();
-        self.release_game();
-        Reaction::capture(self.capture.release())
     }
 
     /// The application saw a key event before AppKit dispatches it: true when the input takes
     /// it ([`app_takes`]).
     fn app_key(&mut self, down: bool, key: KeyInput) -> bool {
-        if !app_takes(self.capture.keys_are_the_guest_s(), down, key.flags) {
+        if !app_takes(key.flags) {
             return false;
         }
         if down {
@@ -575,21 +647,12 @@ impl InputLogic {
     }
 
     /// The window stopped being key.
-    fn focus_lost(&mut self) -> Reaction {
-        let was = self.capture.resign_key();
+    fn focus_lost(&mut self) {
         self.lift_keys();
         self.lift_buttons();
         self.game.lift(self.motion.as_deref());
         self.end_game();
-        Reaction::capture(was)
-    }
-
-    /// Release Input.
-    fn release_capture(&mut self) -> Reaction {
-        let was = self.capture.release();
-        self.lift_keys();
-        self.release_game();
-        Reaction::capture(was)
+        self.let_go_away();
     }
 
     /// The window is closing.
@@ -598,7 +661,7 @@ impl InputLogic {
         self.lift_buttons();
         self.game.lift(self.motion.as_deref());
         self.end_game();
-        self.capture.release();
+        self.let_go_away();
     }
 }
 
@@ -703,6 +766,16 @@ fn scroll_input(event: &NSEvent) -> ScrollInput {
     }
 }
 
+/// Puts the host's pointer at `at`, in the displays' global coordinates, where a drag gone past
+/// another window's image's edge ended over this window's display, so that the host's pointer and
+/// the guest's cursor agree ([`crate::Window::pointer_dropped_from_beyond`]):
+/// `CGWarpMouseCursorPosition`, then joined to the mouse, which ends the warp's pause of the
+/// mouse's events. Neither asks the person for a permission.
+pub(crate) fn put_pointer(at: CGPoint) {
+    CGWarpMouseCursorPosition(at);
+    associate_mouse(true);
+}
+
 /// One window's input state.
 #[derive(Debug)]
 pub(crate) struct InputState {
@@ -710,21 +783,27 @@ pub(crate) struct InputState {
     window: Arc<Window>,
     /// The decisions.
     logic: InputLogic,
-    /// Whether this window holds the system's hot keys off: while captured.
-    holds_hotkeys: bool,
+    /// Whether the host's cursor is hidden while a drag is past the image's edge (`NSCursor`'s
+    /// `hide`, undone once by its `unhide`).
+    hidden: bool,
 }
 
 impl InputState {
     /// The input state of `window`, made on the main thread, driving the guest's mouse where the
-    /// host gives it, with capture on or off as the host's setting says ([`crate::env`]).
+    /// host gives it.
     pub(crate) fn new(window: Arc<Window>) -> InputState {
         let mut logic = InputLogic::new(crate::native::is_iso_keyboard());
-        logic.capture = Capture::with_setting(crate::env::settings().capture);
-        logic.motion = window.callbacks().and_then(|callbacks| callbacks.motion);
+        if crate::env::settings().capture {
+            let callbacks = window.callbacks();
+            logic.motion = callbacks
+                .as_ref()
+                .and_then(|callbacks| callbacks.motion.clone());
+            logic.beyond = callbacks.and_then(|callbacks| callbacks.beyond);
+        }
         InputState {
             window,
             logic,
-            holds_hotkeys: false,
+            hidden: false,
         }
     }
 
@@ -737,8 +816,8 @@ impl InputState {
 
     /// Sends what the event decided through the host's callbacks while the window lives
     /// ([`Window::send_each`]), each pointer event telling the window first
-    /// ([`Window::pointer_sent`]), and has the system's hot keys follow capture.
-    fn finish(&mut self, reaction: Reaction) -> Reaction {
+    /// ([`Window::pointer_sent`]).
+    fn finish(&mut self) {
         let window = &self.window;
         window.send_each(std::mem::take(&mut self.logic.out), |callbacks, event| {
             if matches!(event, ToHost::Pointer(_)) {
@@ -746,32 +825,33 @@ impl InputState {
             }
             call_host(callbacks, event);
         });
-        let captured = self.logic.capture.is_captured();
-        if captured != self.holds_hotkeys {
-            self.holds_hotkeys = captured;
-            hotkeys::set_system_hotkeys_disabled(captured);
-        }
-        reaction
     }
 
     /// A button went down (`mouseDown:`, `rightMouseDown:`, `otherMouseDown:`).
-    pub(crate) fn mouse_down(&mut self, event: &NSEvent, cx: &ViewContext) -> Reaction {
-        let reaction = self
-            .logic
+    pub(crate) fn mouse_down(&mut self, event: &NSEvent, cx: &ViewContext) {
+        self.logic
             .button_down(button_bit(event), modifier_flags(event), cx);
-        self.finish(reaction)
+        self.finish();
     }
 
     /// A button went up (`mouseUp:`, `rightMouseUp:`, `otherMouseUp:`).
-    pub(crate) fn mouse_up(&mut self, event: &NSEvent, cx: &ViewContext) -> Reaction {
-        let reaction = self.logic.button_up(button_bit(event), cx);
-        self.finish(reaction)
+    pub(crate) fn mouse_up(&mut self, event: &NSEvent, cx: &ViewContext) {
+        self.logic.button_up(button_bit(event), cx);
+        self.finish();
     }
 
     /// The pointer moved, with or without a button held (`mouseMoved:`, `*MouseDragged:`).
-    pub(crate) fn mouse_moved(&mut self, event: &NSEvent, cx: &ViewContext) -> Reaction {
-        let reaction = self.logic.moved(unaccelerated_motion(event), cx);
-        self.finish(reaction)
+    pub(crate) fn mouse_moved(&mut self, event: &NSEvent, cx: &ViewContext) {
+        if self.logic.away.is_away() {
+            let by = (
+                msg::get("deltaX", || event.deltaX()),
+                msg::get("deltaY", || event.deltaY()),
+            );
+            self.logic.moved_away(by, cx);
+        } else {
+            self.logic.moved(unaccelerated_motion(event), cx);
+        }
+        self.finish();
     }
 
     /// The guest showed or hid its cursor (the module doc).
@@ -784,16 +864,19 @@ impl InputState {
     /// the logic asks: `CGAssociateMouseAndMouseCursorPosition`, whose events go on reporting the
     /// mouse's motion with the pointer still. Letting go warps the pointer to the point and
     /// joins it to the mouse again, which also ends the warp's pause of the mouse's events. A
-    /// hold the OS refuses gives the pointer back to the window, where it was held.
-    pub(crate) fn apply_hold(&mut self, global: impl Fn((f64, f64)) -> Option<CGPoint>) {
+    /// hold the OS refuses gives the pointer back to the window, where it was held. Whether a hold
+    /// was applied, so that the title follows ([`Self::title_suffix`]).
+    pub(crate) fn apply_hold(&mut self, global: impl Fn((f64, f64)) -> Option<CGPoint>) -> bool {
+        let mut applied = false;
         while let Some(hold) = self.logic.hold.take() {
-            let title = self.window.title();
+            applied = true;
+            let window = Arc::clone(&self.window);
+            let title = window.title();
             match hold {
-                Hold::Raw | Hold::Lock => {
+                Hold::Raw => {
                     let held = associate_mouse(false);
                     log::debug!(
-                        "window {title:?}: the captured pointer drives the guest's mouse \
-                         (held: {held})"
+                        "window {title:?}: the pointer drives the guest's mouse (held: {held})"
                     );
                     if !held {
                         log::warn!(
@@ -803,52 +886,90 @@ impl InputState {
                         self.logic.lock_refused();
                     }
                 }
+                Hold::Lock => {
+                    // A drag gone past the image's edge: the host's cursor hides, as the guest's
+                    // goes on over another display's window, which draws it.
+                    let held = associate_mouse(false);
+                    log::debug!(
+                        "window {title:?}: the pointer goes past the image's edge (held: {held})"
+                    );
+                    if held {
+                        self.hide_cursor(true);
+                    } else {
+                        log::warn!(
+                            "window {title:?}: the pointer cannot be held still, so it stays at \
+                             the image's edge"
+                        );
+                        self.logic.lock_refused();
+                    }
+                }
                 Hold::Unlock(point) => {
                     if let Some(at) = global(point) {
                         CGWarpMouseCursorPosition(at);
                     }
                     associate_mouse(true);
+                    self.hide_cursor(false);
                     log::debug!("window {title:?}: the pointer is back at {point:?}");
                 }
+                Hold::Free => {
+                    associate_mouse(true);
+                    self.hide_cursor(false);
+                    log::debug!("window {title:?}: the pointer is let go where it is");
+                }
             }
+        }
+        applied
+    }
+
+    /// Hides the host's cursor (`hide`), or shows it again where this window hid it (`unhide`):
+    /// `NSCursor`'s, which count, so each hide is undone once.
+    fn hide_cursor(&mut self, hide: bool) {
+        if hide == self.hidden {
+            return;
+        }
+        self.hidden = hide;
+        if hide {
+            NSCursor::hide();
+        } else {
+            NSCursor::unhide();
         }
     }
 
     /// The wheel or a trackpad scrolled (`scrollWheel:`): smoothly where the host's callbacks
     /// take it.
-    pub(crate) fn scroll_wheel(&mut self, event: &NSEvent, cx: &ViewContext) -> Reaction {
+    pub(crate) fn scroll_wheel(&mut self, event: &NSEvent, cx: &ViewContext) {
         let smooth = self
             .window
             .callbacks()
             .is_some_and(|callbacks| callbacks.scroll.is_some());
-        let reaction = self.logic.scrolled(scroll_input(event), smooth, cx);
-        self.finish(reaction)
+        self.logic.scrolled(scroll_input(event), smooth, cx);
+        self.finish();
     }
 
     /// `keyDown:`.
-    pub(crate) fn key_down(&mut self, event: &NSEvent) -> Reaction {
+    pub(crate) fn key_down(&mut self, event: &NSEvent) {
         self.follow_keyboard();
-        let reaction = self.logic.key_down(key_input(event, true));
-        self.finish(reaction)
+        self.logic.key_down(key_input(event, true));
+        self.finish();
     }
 
     /// `keyUp:`.
-    pub(crate) fn key_up(&mut self, event: &NSEvent) -> Reaction {
+    pub(crate) fn key_up(&mut self, event: &NSEvent) {
         self.follow_keyboard();
-        let reaction = self.logic.key_up(key_input(event, true));
-        self.finish(reaction)
+        self.logic.key_up(key_input(event, true));
+        self.finish();
     }
 
     /// `flagsChanged:`.
-    pub(crate) fn flags_changed(&mut self, event: &NSEvent) -> Reaction {
+    pub(crate) fn flags_changed(&mut self, event: &NSEvent) {
         self.follow_keyboard();
-        let reaction = self.logic.flags_changed(key_input(event, false));
-        self.finish(reaction)
+        self.logic.flags_changed(key_input(event, false));
+        self.finish();
     }
 
     /// The application's `sendEvent:` saw `event` while this window is key, before AppKit
-    /// dispatches it: true when the input took it, and AppKit must not see it (a ⌘ key-down
-    /// while captured, a key-up under ⌘). Every other event is AppKit's to dispatch.
+    /// dispatches it: true when the input took it, and AppKit must not see it (a key with ⌘
+    /// held). Every other event is AppKit's to dispatch.
     pub(crate) fn app_send_event(&mut self, event: &NSEvent, _cx: &ViewContext) -> bool {
         let kind = event_type(event);
         let down = match kind {
@@ -856,68 +977,33 @@ impl InputState {
             NSEventType::KeyUp => false,
             _ => return false,
         };
-        if !app_takes(
-            self.logic.capture.keys_are_the_guest_s(),
-            down,
-            modifier_flags(event),
-        ) {
+        if !app_takes(modifier_flags(event)) {
             return false;
         }
         self.follow_keyboard();
         let taken = self.logic.app_key(down, key_input(event, true));
-        self.finish(Reaction::default());
+        self.finish();
         taken
     }
 
-    /// The window stopped being key: capture ends and every key and button held goes up.
-    pub(crate) fn focus_lost(&mut self) -> Reaction {
-        let reaction = self.logic.focus_lost();
-        self.finish(reaction)
+    /// The window stopped being key: every key and button held goes up, and a game's lock lets
+    /// the pointer go.
+    pub(crate) fn focus_lost(&mut self) {
+        self.logic.focus_lost();
+        self.finish();
     }
 
-    /// The person chose Release Input: capture ends and every key held goes up.
-    pub(crate) fn release_capture(&mut self) -> Reaction {
-        let reaction = self.logic.release_capture();
-        self.finish(reaction)
-    }
-
-    /// The window is closing: every key and button held goes up, and capture ends.
+    /// The window is closing: every key and button held goes up, and a game's lock lets the
+    /// pointer go.
     pub(crate) fn window_closing(&mut self) {
         self.logic.window_closing();
-        self.finish(Reaction::default());
+        self.finish();
     }
 
-    /// Whether input, the keyboard and the pointer, is captured.
-    pub(crate) fn is_captured(&self) -> bool {
-        self.logic.capture.is_captured()
-    }
-
-    /// Where the host's pointer is held over `image`, the image's rectangle in the view's points:
-    /// the image while captured ([`Capture::pointer_confinement`]).
-    pub(crate) fn pointer_confinement(&self, image: Rect) -> Option<Rect> {
-        self.logic.capture.pointer_confinement(image)
-    }
-
-    /// Whether the person may resize the window: not while captured
-    /// ([`Capture::window_resizable`]).
-    pub(crate) fn window_resizable(&self) -> bool {
-        self.logic.capture.window_resizable()
-    }
-
-    /// What the window's title ends with in the current capture state, with the release chord
-    /// in macOS's symbols for its keys.
+    /// What the window's title ends with: ⌃⌥⌘ while a game's lock holds the pointer
+    /// ([`grab::held_suffix`]), nothing otherwise.
     pub(crate) fn title_suffix(&self) -> &'static str {
-        self.logic.capture.title_suffix(HostOs::MacOs)
-    }
-}
-
-impl Drop for InputState {
-    /// A window gone while captured lets go of the system's hot keys, which would otherwise stay
-    /// off for the process.
-    fn drop(&mut self) {
-        if self.holds_hotkeys {
-            hotkeys::set_system_hotkeys_disabled(false);
-        }
+        grab::held_suffix(HostOs::MacOs, false, self.logic.game.is_on())
     }
 }
 
@@ -1003,13 +1089,12 @@ mod tests {
         std::mem::take(&mut logic.out)
     }
 
-    /// A logic whose keyboard is captured, with nothing sent yet.
-    fn captured() -> InputLogic {
+    /// A logic whose key window took a click in the image, with nothing sent yet.
+    fn clicked() -> InputLogic {
         let mut logic = InputLogic::new(false);
         logic.button_down(BUTTON_LEFT, 0, &at((500.0, 300.0)));
         logic.button_up(BUTTON_LEFT, &at((500.0, 300.0)));
         sent(&mut logic);
-        assert!(logic.capture.is_captured());
         logic
     }
 
@@ -1022,7 +1107,7 @@ mod tests {
         let on_ansi = keymap::usb_usage(KVK_ISO_SECTION, false).unwrap();
         assert_ne!(on_iso, on_ansi, "the ISO answer moves the key");
         for (at_down, at_up, usage) in [(true, false, on_iso), (false, true, on_ansi)] {
-            let mut logic = captured();
+            let mut logic = clicked();
             logic.iso = at_down;
             logic.key_down(key(KVK_ISO_SECTION, 0));
             logic.iso = at_up;
@@ -1038,31 +1123,21 @@ mod tests {
         }
     }
 
-    /// The click that makes the window key captures the keyboard, and is not sent, nor is its
-    /// release
+    /// The click that makes the window key, which the view takes, is sent with its release, as any
+    /// other
     #[test]
-    fn the_click_that_makes_the_window_key_is_not_sent() {
+    fn the_click_that_makes_the_window_key_is_sent() {
         let mut logic = InputLogic::new(false);
         let cx = ViewContext {
             window_is_key: false,
             ..at((500.0, 300.0))
         };
+        logic.button_down(BUTTON_LEFT, 0, &cx);
+        logic.button_up(BUTTON_LEFT, &at((500.0, 300.0)));
         assert_eq!(
-            logic.button_down(BUTTON_LEFT, 0, &cx),
-            Reaction::capture(true)
+            sent(&mut logic),
+            vec![pointer(800, 500, BUTTON_LEFT), pointer(800, 500, 0)]
         );
-        assert!(logic.capture.is_captured());
-        assert_eq!(
-            logic.button_up(BUTTON_LEFT, &at((500.0, 300.0))),
-            Reaction::default()
-        );
-        assert_eq!(sent(&mut logic), vec![]);
-        // The next click is the guest's.
-        assert_eq!(
-            logic.button_down(BUTTON_LEFT, 0, &at((500.0, 300.0))),
-            Reaction::capture(false)
-        );
-        assert_eq!(sent(&mut logic), vec![pointer(800, 500, BUTTON_LEFT)]);
     }
 
     /// A click in the image is sent with its button, and its release without; a click with
@@ -1070,7 +1145,6 @@ mod tests {
     #[test]
     fn a_click_in_the_image_is_sent_with_its_button() {
         let mut logic = InputLogic::new(false);
-        logic.capture.click_in_image(true);
         logic.button_down(BUTTON_LEFT, 0, &at((100.0, 50.0)));
         logic.button_down(BUTTON_RIGHT, 0, &at((100.5, 50.5)));
         logic.button_up(BUTTON_LEFT, &at((101.0, 51.0)));
@@ -1086,43 +1160,29 @@ mod tests {
         );
     }
 
-    /// A click of a button past the guest tablet's five (the host's sixth on) is not sent and
-    /// does not capture, as on Linux; nor is its release
+    /// A click of a button past the guest tablet's five (the host's sixth on) is not sent, as on
+    /// Linux; nor is its release
     #[test]
     fn a_button_past_the_fifth_starts_nothing() {
         let mut logic = InputLogic::new(false);
         let sixth = geometry::button_bit(5);
         assert_eq!(sixth, 0);
-        assert_eq!(
-            logic.button_down(sixth, L_COMMAND, &at((500.0, 300.0))),
-            Reaction::default()
-        );
-        assert_eq!(
-            logic.button_up(sixth, &at((500.0, 300.0))),
-            Reaction::default()
-        );
-        assert!(!logic.capture.is_captured());
+        logic.button_down(sixth, L_COMMAND, &at((500.0, 300.0)));
+        logic.button_up(sixth, &at((500.0, 300.0)));
         assert_eq!(sent(&mut logic), vec![]);
-        // Captured, it sends nothing either.
-        let mut logic = captured();
+        // After a click, it sends nothing either.
+        let mut logic = clicked();
         logic.button_down(sixth, 0, &at((500.0, 300.0)));
         logic.button_up(sixth, &at((500.0, 300.0)));
         assert_eq!(sent(&mut logic), vec![]);
     }
 
-    /// A click outside the image (on the bars) is not sent and does not capture
+    /// A click outside the image (on the bars) is not sent, nor is its release
     #[test]
     fn a_click_outside_the_image_starts_nothing() {
         let mut logic = InputLogic::new(false);
-        assert_eq!(
-            logic.button_down(BUTTON_LEFT, 0, &at((50.0, 300.0))),
-            Reaction::default()
-        );
-        assert_eq!(
-            logic.button_up(BUTTON_LEFT, &at((50.0, 300.0))),
-            Reaction::default()
-        );
-        assert!(!logic.capture.is_captured());
+        logic.button_down(BUTTON_LEFT, 0, &at((50.0, 300.0)));
+        logic.button_up(BUTTON_LEFT, &at((50.0, 300.0)));
         assert_eq!(sent(&mut logic), vec![]);
     }
 
@@ -1135,7 +1195,7 @@ mod tests {
                 guest,
                 ..at((500.0, 300.0))
             };
-            assert_eq!(logic.button_down(BUTTON_LEFT, 0, &cx), Reaction::default());
+            logic.button_down(BUTTON_LEFT, 0, &cx);
             logic.moved((0.0, 0.0), &cx);
             for smooth in [false, true] {
                 logic.scrolled(
@@ -1149,7 +1209,6 @@ mod tests {
                 );
             }
             logic.button_up(BUTTON_LEFT, &cx);
-            assert!(!logic.capture.is_captured());
             assert_eq!(sent(&mut logic), vec![], "{guest:?}");
         }
     }
@@ -1158,7 +1217,7 @@ mod tests {
     /// ends it in the guest
     #[test]
     fn a_drag_keeps_going_outside_the_window() {
-        let mut logic = captured();
+        let mut logic = clicked();
         logic.button_down(BUTTON_LEFT, 0, &at((580.0, 350.0)));
         logic.moved((0.0, 0.0), &at((5000.0, 350.0)));
         logic.moved((0.0, 0.0), &at((5000.0, -40.0)));
@@ -1174,7 +1233,8 @@ mod tests {
         );
     }
 
-    /// Moves are sent where the guest pixel changes, over the bars too, held at the edge
+    /// Moves are sent where the guest pixel changes, over the image alone: over the bars only in
+    /// a drag, held at the edge
     #[test]
     fn moves_are_sent_where_the_guest_pixel_changes() {
         let mut logic = InputLogic::new(false);
@@ -1184,11 +1244,7 @@ mod tests {
         logic.moved((0.0, 0.0), &at((20.0, 350.0)));
         assert_eq!(
             sent(&mut logic),
-            vec![
-                pointer(960, 600, 0),
-                pointer(961, 600, 0),
-                pointer(0, 600, 0)
-            ]
+            vec![pointer(960, 600, 0), pointer(961, 600, 0)]
         );
     }
 
@@ -1387,7 +1443,7 @@ mod tests {
     #[test]
     fn unmapped_keys_are_dropped() {
         let mut logic = InputLogic::new(false);
-        assert_eq!(logic.key_down(key(KVK_FN, 0)), Reaction::default());
+        logic.key_down(key(KVK_FN, 0));
         logic.key_up(key(KVK_FN, 0));
         assert_eq!(sent(&mut logic), vec![]);
     }
@@ -1405,48 +1461,28 @@ mod tests {
     }
 
     /// A modifier held down before the window was key reaches the guest before the click it
-    /// came with; a click not sent brings nothing
+    /// came with, the click that makes the window key among them; a click not sent brings nothing
     #[test]
     fn a_missed_modifier_is_made_good_before_the_click() {
         let mut logic = InputLogic::new(false);
+        logic.button_down(BUTTON_LEFT, L_COMMAND, &at((50.0, 50.0)));
+        assert_eq!(sent(&mut logic), vec![], "on the bars");
         let cx = ViewContext {
             window_is_key: false,
             ..at((100.0, 50.0))
         };
         logic.button_down(BUTTON_LEFT, L_COMMAND, &cx);
-        assert_eq!(sent(&mut logic), vec![]);
-        logic.button_down(BUTTON_LEFT, L_COMMAND, &at((100.0, 50.0)));
         assert_eq!(
             sent(&mut logic),
             vec![down(COMMAND), pointer(0, 0, BUTTON_LEFT)]
         );
     }
 
-    /// Uncaptured, a key with ⌘ is the menu's: passed on, not sent (⌘ itself is); other keys
-    /// are the guest's, and AppKit keeps the ⌘ key-down
+    /// A ⌘ key-down is taken from AppKit before the menu sees it, and reaches the guest, ⌘Q among
+    /// them: the menu is the pointer's
     #[test]
-    fn uncaptured_command_keys_go_to_the_menu() {
+    fn command_keys_reach_the_guest_not_the_menu() {
         let mut logic = InputLogic::new(false);
-        logic.flags_changed(key(KVK_COMMAND, L_COMMAND));
-        assert!(!logic.app_key(true, key(KVK_Q, L_COMMAND)));
-        assert_eq!(
-            logic.key_down(key(KVK_Q, L_COMMAND)),
-            Reaction {
-                capture_changed: false,
-                pass_on: true
-            }
-        );
-        logic.flags_changed(key(KVK_COMMAND, 0));
-        assert!(!logic.app_key(true, key(KVK_A, 0)));
-        assert_eq!(logic.key_down(key(KVK_A, 0)), Reaction::default());
-        assert_eq!(sent(&mut logic), vec![down(COMMAND), up(COMMAND), down(A)]);
-    }
-
-    /// Captured, a ⌘ key-down is taken from AppKit before the menu sees it, and reaches the
-    /// guest
-    #[test]
-    fn captured_command_keys_reach_the_guest_not_the_menu() {
-        let mut logic = captured();
         logic.flags_changed(key(KVK_COMMAND, L_COMMAND));
         assert!(logic.app_key(true, key(KVK_Q, L_COMMAND)));
         // Its repeats are taken too, and dropped.
@@ -1464,23 +1500,14 @@ mod tests {
         assert_eq!(sent(&mut logic), vec![down(COMMAND), down(Q), up(Q)]);
     }
 
-    /// With capture off, a click in the image is sent and captures nothing; the pointer is sent
-    /// over the image alone, and outside it only in a drag; a ⌘ key-down is taken from AppKit
-    /// before the menu and reaches the guest, as while captured; ⌃⌥⌘ releases nothing; the
-    /// title says capture is off
+    /// The pointer is sent over the image alone, and outside it only in a drag; ⌃⌥⌘ with no game's
+    /// lock lets go of nothing, its keys the guest's
     #[test]
-    fn capture_off_sends_keys_and_the_pointer_over_the_image_and_holds_nothing() {
+    fn the_pointer_is_sent_over_the_image_alone_and_the_chord_alone_lets_go_of_nothing() {
         let mut logic = InputLogic::new(false);
-        logic.capture = Capture::with_setting(false);
         logic.moved((0.0, 0.0), &at((580.0, 350.0)));
         logic.moved((0.0, 0.0), &at((20.0, 350.0)));
-        assert_eq!(
-            logic.button_down(BUTTON_LEFT, 0, &at((580.0, 350.0))),
-            Reaction::default()
-        );
-        assert!(!logic.capture.is_captured());
-        assert_eq!(logic.capture.pointer_confinement(IMAGE), None);
-        assert!(logic.capture.window_resizable());
+        logic.button_down(BUTTON_LEFT, 0, &at((580.0, 350.0)));
         logic.moved((0.0, 0.0), &at((20.0, 350.0)));
         logic.button_up(BUTTON_LEFT, &at((20.0, 350.0)));
         logic.moved((0.0, 0.0), &at((10.0, 350.0)));
@@ -1494,34 +1521,22 @@ mod tests {
             ]
         );
         logic.flags_changed(key(KVK_COMMAND, L_COMMAND));
-        assert!(logic.app_key(true, key(KVK_Q, L_COMMAND)));
-        assert!(logic.app_key(false, key(KVK_Q, L_COMMAND)));
         logic.flags_changed(key(KVK_CONTROL, L_COMMAND | L_CONTROL));
-        assert_eq!(
-            logic.flags_changed(key(KVK_OPTION, L_COMMAND | L_CONTROL | L_OPTION)),
-            Reaction::default()
-        );
-        assert!(!logic.capture.is_captured());
+        logic.flags_changed(key(KVK_OPTION, L_COMMAND | L_CONTROL | L_OPTION));
         assert_eq!(
             sent(&mut logic),
-            vec![down(COMMAND), down(Q), up(Q), down(CONTROL), down(OPTION)]
+            vec![down(COMMAND), down(CONTROL), down(OPTION)]
         );
-        assert_eq!(
-            logic.capture.title_suffix(HostOs::MacOs),
-            " \u{2014} input capture off"
-        );
+        assert_eq!(logic.hold, None);
     }
 
-    /// A key-up under ⌘, which AppKit never hands the view, is taken and reaches the guest,
-    /// captured or not
+    /// A key-up under ⌘, which AppKit never hands the view, is taken and reaches the guest
     #[test]
     fn key_ups_under_command_reach_the_guest() {
-        assert!(app_takes(false, false, L_COMMAND));
-        assert!(app_takes(true, false, L_COMMAND));
-        assert!(app_takes(true, true, L_COMMAND));
-        assert!(!app_takes(false, true, L_COMMAND));
-        assert!(!app_takes(true, false, L_SHIFT));
-        assert!(!app_takes(true, true, 0));
+        assert!(app_takes(L_COMMAND));
+        assert!(app_takes(L_COMMAND | L_SHIFT));
+        assert!(!app_takes(L_SHIFT));
+        assert!(!app_takes(0));
         let mut logic = InputLogic::new(false);
         logic.key_down(key(KVK_A, 0));
         logic.flags_changed(key(KVK_COMMAND, L_COMMAND));
@@ -1531,91 +1546,70 @@ mod tests {
         assert_eq!(sent(&mut logic), vec![down(A), down(COMMAND), up(A)]);
     }
 
-    /// ⌃⌥⌘ while captured lifts every key held and releases capture
+    /// ⌃⌥⌘ while a game's lock holds lifts every key held and ends the lock; the modifiers still
+    /// held are the guest's again at their next change, and with no lock the chord is only
+    /// modifiers
     #[test]
-    fn the_release_chord_lifts_every_key_and_releases() {
-        let mut logic = captured();
+    fn the_release_chord_lifts_every_key_and_ends_a_game_s_lock() {
+        let mouse = Arc::new(Mouse::default());
+        let mut logic = in_game(&mouse);
         logic.key_down(key(KVK_A, 0));
         logic.flags_changed(key(KVK_CONTROL, L_CONTROL));
         logic.flags_changed(key(KVK_OPTION, L_CONTROL | L_OPTION));
         assert_eq!(sent(&mut logic), vec![down(A), down(CONTROL), down(OPTION)]);
-        assert_eq!(
-            logic.flags_changed(key(KVK_COMMAND, L_CONTROL | L_OPTION | L_COMMAND)),
-            Reaction::capture(true)
-        );
-        assert!(!logic.capture.is_captured());
+        logic.flags_changed(key(KVK_COMMAND, L_CONTROL | L_OPTION | L_COMMAND));
+        assert_eq!(logic.hold.take(), Some(Hold::Unlock((600.0, 350.0))));
+        assert!(!logic.game.is_on());
         assert_eq!(
             sent(&mut logic),
             vec![down(COMMAND), up(COMMAND), up(OPTION), up(CONTROL), up(A)]
         );
-        // The modifiers still held are the guest's again at their next change, and uncaptured
-        // the chord is only modifiers.
-        assert_eq!(
-            logic.flags_changed(key(KVK_COMMAND, L_CONTROL | L_OPTION)),
-            Reaction::default()
-        );
-        assert_eq!(
-            logic.flags_changed(key(KVK_COMMAND, L_CONTROL | L_OPTION | L_COMMAND)),
-            Reaction::default()
-        );
+        logic.flags_changed(key(KVK_COMMAND, L_CONTROL | L_OPTION));
+        logic.flags_changed(key(KVK_COMMAND, L_CONTROL | L_OPTION | L_COMMAND));
+        assert_eq!(logic.hold.take(), None);
         assert_eq!(
             sent(&mut logic),
             vec![down(CONTROL), down(OPTION), down(COMMAND)]
         );
     }
 
-    /// Losing the keyboard releases capture, and lifts every key and button held
+    /// Losing the keyboard lifts every key and button held
     #[test]
-    fn losing_focus_lifts_every_key_and_releases() {
-        let mut logic = captured();
+    fn losing_focus_lifts_every_key_and_button() {
+        let mut logic = clicked();
         logic.button_down(BUTTON_LEFT, 0, &at((100.0, 50.0)));
         logic.flags_changed(key(KVK_CONTROL, L_CONTROL));
         logic.key_down(key(KVK_A, L_CONTROL));
         sent(&mut logic);
-        assert_eq!(logic.focus_lost(), Reaction::capture(true));
-        assert!(!logic.capture.is_captured());
+        logic.focus_lost();
         assert_eq!(sent(&mut logic), vec![up(A), up(CONTROL), pointer(0, 0, 0)]);
-        // The button's release that follows sends nothing, and a second loss changes nothing.
+        // The button's release that follows sends nothing, nor does a second loss.
         logic.button_up(BUTTON_LEFT, &at((100.0, 50.0)));
-        assert_eq!(logic.focus_lost(), Reaction::capture(false));
+        logic.focus_lost();
         assert_eq!(sent(&mut logic), vec![]);
     }
 
-    /// Release Input releases capture and lifts every key held
-    #[test]
-    fn releasing_capture_lifts_every_key() {
-        let mut logic = captured();
-        logic.key_down(key(KVK_A, 0));
-        logic.key_down(key(KVK_Q, 0));
-        sent(&mut logic);
-        assert_eq!(logic.release_capture(), Reaction::capture(true));
-        assert_eq!(sent(&mut logic), vec![up(Q), up(A)]);
-        assert_eq!(logic.release_capture(), Reaction::capture(false));
-    }
-
-    /// Closing lifts every key and button held, and releases capture
+    /// Closing lifts every key and button held
     #[test]
     fn closing_lifts_every_key() {
-        let mut logic = captured();
+        let mut logic = clicked();
         logic.button_down(BUTTON_RIGHT, 0, &at((100.0, 50.0)));
         logic.key_down(key(KVK_A, 0));
         sent(&mut logic);
         logic.window_closing();
-        assert!(!logic.capture.is_captured());
         assert_eq!(sent(&mut logic), vec![up(A), pointer(0, 0, 0)]);
     }
 
-    /// A close the person cancels at the question leaves nothing held and capture released: the
-    /// key and the button let go while the question was up send nothing more, a key reaches the
-    /// guest, and a click in the image captures again
+    /// A close the person cancels at the question leaves nothing held: the key and the button let
+    /// go while the question was up send nothing more, a key reaches the guest, and a click in the
+    /// image is sent
     #[test]
     fn a_cancelled_close_leaves_nothing_held_and_the_input_goes_on() {
-        let mut logic = captured();
+        let mut logic = clicked();
         logic.button_down(BUTTON_RIGHT, 0, &at((100.0, 50.0)));
         logic.key_down(key(KVK_A, 0));
         sent(&mut logic);
         logic.window_closing();
-        assert!(!logic.capture.is_captured());
         assert_eq!(sent(&mut logic), vec![up(A), pointer(0, 0, 0)]);
         logic.key_up(key(KVK_A, 0));
         logic.button_up(BUTTON_RIGHT, &at((100.0, 50.0)));
@@ -1624,19 +1618,32 @@ mod tests {
         logic.key_up(key(KVK_Q, 0));
         assert_eq!(sent(&mut logic), vec![down(Q), up(Q)]);
         logic.button_down(BUTTON_LEFT, 0, &at((500.0, 300.0)));
-        assert!(logic.capture.is_captured());
+        assert_eq!(sent(&mut logic), vec![pointer(800, 500, BUTTON_LEFT)]);
     }
 
-    /// A captured logic driving `mouse` once the guest hides its cursor.
-    fn captured_with(mouse: &Arc<Mouse>) -> InputLogic {
-        let mut logic = captured();
+    /// A logic whose key window took a click, driving `mouse` once the guest hides its cursor.
+    fn clicked_with(mouse: &Arc<Mouse>) -> InputLogic {
+        let mut logic = clicked();
         logic.motion = Some(Arc::clone(mouse) as Arc<dyn PointerMotion>);
         logic
     }
 
+    /// [`clicked_with`], the pointer held at (600, 350) driving `mouse`, nothing sent yet.
+    fn in_game(mouse: &Arc<Mouse>) -> InputLogic {
+        let mut logic = clicked_with(mouse);
+        mouse.hide_for(0);
+        logic.moved((1.0, 0.0), &at((599.0, 350.0)));
+        mouse.hide_for(SETTLE_NS);
+        logic.moved((1.0, 0.0), &at((600.0, 350.0)));
+        assert_eq!(logic.hold.take(), Some(Hold::Raw));
+        sent(&mut logic);
+        logic
+    }
+
     /// Outside a game the tablet hears exactly what it hears with no guest's mouse, and the
-    /// guest's mouse nothing: captured while the guest shows its cursor, or hides it for less than
-    /// the settle past the hide's first move, however long the hide
+    /// guest's mouse nothing: in a key window while the guest shows its cursor, or hides it for
+    /// less than the settle past the hide's first move, however long the hide; in a window that
+    /// is not key, or over the bars, however long it hides it
     #[test]
     fn the_tablet_s_events_are_unchanged_outside_a_game() {
         let desk_work = |logic: &mut InputLogic| {
@@ -1654,27 +1661,54 @@ mod tests {
             );
             sent(logic)
         };
-        let plain = desk_work(&mut captured());
+        let plain = desk_work(&mut clicked());
         assert!(!plain.is_empty());
         for hidden in [None, Some(SETTLE_NS - 1), Some(20 * SETTLE_NS)] {
             let mouse = Arc::new(Mouse::default());
             *mouse.hidden.lock() = hidden;
-            let mut logic = captured_with(&mouse);
+            let mut logic = clicked_with(&mouse);
             assert_eq!(desk_work(&mut logic), plain, "hidden for {hidden:?}");
             assert_eq!(logic.hold, None);
             assert_eq!(mouse.take(), vec![]);
         }
+        let mouse = Arc::new(Mouse::default());
+        let mut logic = clicked_with(&mouse);
+        for (n, x) in [(0, 580.0), (2, 640.0), (40, 600.0)] {
+            mouse.hide_for(n * SETTLE_NS);
+            let not_key = ViewContext {
+                window_is_key: false,
+                ..at((x, 350.0))
+            };
+            logic.moved((1.0, 0.0), &not_key);
+        }
+        assert_eq!(logic.hold, None, "not key");
+        assert_eq!(
+            sent(&mut logic),
+            vec![
+                pointer(960, 600, 0),
+                pointer(1080, 600, 0),
+                pointer(1000, 600, 0)
+            ]
+        );
+        for (n, x) in [(41, 50.0), (80, 40.0)] {
+            mouse.hide_for(n * SETTLE_NS);
+            logic.moved((1.0, 0.0), &at((x, 350.0)));
+        }
+        assert_eq!(logic.hold, None, "over the bars");
+        assert_eq!(sent(&mut logic), vec![]);
+        assert_eq!(mouse.take(), vec![]);
     }
 
-    /// Captured, once the guest's hide of its cursor has outlived the hide's first move, which
-    /// the tablet takes, by the settle, the pointer is held still and its unaccelerated motion,
+    /// With the window key and the pointer over the image, once the guest's hide of its cursor
+    /// has outlived the hide's first move, which the tablet takes, by the settle, the pointer is
+    /// held still and its unaccelerated motion,
     /// by whole counts, and a mouse wheel's notches drive the guest's mouse; the tablet hears
     /// nothing. Once the guest shows its cursor, the pointer is the window's again, let go over
     /// the guest's cursor, else where it was held
     #[test]
     fn a_hidden_cursor_s_motion_drives_the_guest_s_mouse_until_it_shows() {
         let mouse = Arc::new(Mouse::default());
-        let mut logic = captured_with(&mouse);
+        let mut logic = clicked_with(&mouse);
         mouse.hide_for(0);
         logic.moved((1.0, 0.0), &at((999.0, 350.0)));
         assert_eq!(logic.hold.take(), None, "the hide's first move");
@@ -1735,7 +1769,7 @@ mod tests {
     #[test]
     fn a_button_held_across_the_switch_comes_up_by_its_own_route() {
         let mouse = Arc::new(Mouse::default());
-        let mut logic = captured_with(&mouse);
+        let mut logic = clicked_with(&mouse);
         logic.button_down(BUTTON_RIGHT, 0, &at((600.0, 350.0)));
         assert_eq!(sent(&mut logic), vec![pointer(1000, 600, BUTTON_RIGHT)]);
         mouse.hide_for(0);
@@ -1764,15 +1798,15 @@ mod tests {
         assert_eq!(sent(&mut logic), vec![]);
     }
 
-    /// The release chord, Release Input, losing the keyboard and closing give the window back
-    /// the pointer driving the guest's mouse where it was held, a button held through the mouse
-    /// lifted on the keyboard's loss and the close; a hold the OS refuses gives it back too, and
-    /// is not tried again until capture changes
+    /// The release chord, losing the keyboard and closing give the window back the pointer driving
+    /// the guest's mouse where it was held, a button held through the mouse lifted on the
+    /// keyboard's loss and the close; a hold the OS refuses gives it back too, and is not tried
+    /// again until the window has lost the keyboard
     #[test]
     fn letting_go_of_a_game_gives_the_pointer_back_where_it_was_held() {
         let mouse = Arc::new(Mouse::default());
         let in_game = || {
-            let mut logic = captured_with(&mouse);
+            let mut logic = clicked_with(&mouse);
             mouse.hide_for(0);
             logic.moved((1.0, 0.0), &at((599.0, 350.0)));
             mouse.hide_for(SETTLE_NS);
@@ -1789,11 +1823,7 @@ mod tests {
         logic.flags_changed(key(KVK_CONTROL, L_CONTROL));
         logic.flags_changed(key(KVK_OPTION, L_CONTROL | L_OPTION));
         logic.flags_changed(key(KVK_COMMAND, L_CONTROL | L_OPTION | L_COMMAND));
-        assert!(!logic.capture.is_captured());
-        assert_eq!(logic.hold.take(), Some(Hold::Unlock((600.0, 350.0))));
-
-        let mut logic = in_game();
-        logic.release_capture();
+        assert!(!logic.game.is_on());
         assert_eq!(logic.hold.take(), Some(Hold::Unlock((600.0, 350.0))));
 
         let mut logic = in_game();
@@ -1814,18 +1844,21 @@ mod tests {
         logic.lock_refused();
         assert_eq!(logic.hold.take(), Some(Hold::Unlock((600.0, 350.0))));
         logic.moved((1.0, 0.0), &at((602.0, 350.0)));
-        assert_eq!(logic.hold.take(), None, "not tried again while captured");
+        assert_eq!(logic.hold.take(), None, "not tried again while key");
         assert_eq!(sent(&mut logic), vec![pointer(1004, 600, 0)]);
-        logic.release_capture();
-        logic.button_down(BUTTON_LEFT, 0, &at((602.0, 350.0)));
+        logic.focus_lost();
         logic.moved((1.0, 0.0), &at((604.0, 350.0)));
-        assert_eq!(logic.hold.take(), None, "the next capture's first move");
+        assert_eq!(
+            logic.hold.take(),
+            None,
+            "the first move with the keyboard again"
+        );
         mouse.hide_for(2 * SETTLE_NS);
         logic.moved((1.0, 0.0), &at((606.0, 350.0)));
         assert_eq!(
             logic.hold.take(),
             Some(Hold::Raw),
-            "tried again at the next capture"
+            "tried again with the keyboard again"
         );
         assert_eq!(mouse.take(), vec![]);
     }
@@ -1836,7 +1869,7 @@ mod tests {
     #[test]
     fn a_cursor_hidden_until_the_mouse_moves_drives_nothing() {
         let mouse = Arc::new(Mouse::default());
-        let mut logic = captured_with(&mouse);
+        let mut logic = clicked_with(&mouse);
         for (typed, x, pixel) in [(2, 600.0, 1000), (9, 700.0, 1200)] {
             mouse.hide_for(typed * 1_000_000_000);
             logic.moved((1.0, 0.0), &at((x, 350.0)));
@@ -1854,73 +1887,53 @@ mod tests {
         assert_eq!(mouse.take(), vec![]);
     }
 
-    /// The release chord or Release Input while the pointer drives the guest's mouse leaves the
-    /// rest of that hide to the tablet, as a recorded or shared screen keeps the cursor hidden:
-    /// captured again by a click, every move is the tablet's however long the hide, until the
-    /// guest shows its cursor, and the next hide is a game's again. Losing the keyboard instead
-    /// leaves the hide a game's: captured again, it switches as before
+    /// The release chord while the pointer drives the guest's mouse leaves the rest of that hide
+    /// to the tablet, as a recorded or shared screen keeps the cursor hidden: with the keyboard
+    /// again, every move is the tablet's however long the hide, until the guest shows its cursor,
+    /// and the next hide is a game's again. Losing the keyboard instead leaves the hide a game's:
+    /// with the keyboard again, it switches as before
     #[test]
     fn the_release_chord_leaves_the_rest_of_that_hide_to_the_tablet() {
         let mouse = Arc::new(Mouse::default());
-        let in_game = || {
-            let mut logic = captured_with(&mouse);
-            mouse.hide_for(0);
-            logic.moved((1.0, 0.0), &at((599.0, 350.0)));
-            mouse.hide_for(SETTLE_NS);
-            logic.moved((1.0, 0.0), &at((600.0, 350.0)));
-            assert_eq!(logic.hold.take(), Some(Hold::Raw));
-            sent(&mut logic);
-            logic
-        };
-        let chord: fn(&mut InputLogic) = |logic| {
-            logic.flags_changed(key(KVK_CONTROL, L_CONTROL));
-            logic.flags_changed(key(KVK_OPTION, L_CONTROL | L_OPTION));
-            logic.flags_changed(key(KVK_COMMAND, L_CONTROL | L_OPTION | L_COMMAND));
-        };
-        let menu: fn(&mut InputLogic) = |logic| {
-            logic.release_capture();
-        };
-        for (how, release) in [("the chord", chord), ("Release Input", menu)] {
-            let mut logic = in_game();
-            release(&mut logic);
-            assert!(!logic.capture.is_captured(), "{how}");
-            assert_eq!(logic.hold.take(), Some(Hold::Unlock((600.0, 350.0))));
-            logic.button_down(BUTTON_LEFT, 0, &at((600.0, 350.0)));
-            logic.button_up(BUTTON_LEFT, &at((600.0, 350.0)));
-            assert!(logic.capture.is_captured());
-            sent(&mut logic);
-            for (n, x) in [(3, 595.0), (20, 610.0), (200, 625.0)] {
-                mouse.hide_for(n * SETTLE_NS);
-                logic.moved((1.0, 0.0), &at((x, 350.0)));
-            }
-            assert_eq!(logic.hold.take(), None, "{how}: the same hide");
-            assert_eq!(
-                sent(&mut logic),
-                vec![
-                    pointer(990, 600, 0),
-                    pointer(1020, 600, 0),
-                    pointer(1050, 600, 0),
-                ],
-                "{how}: every move the tablet's"
-            );
-            mouse.show();
-            logic.cursor_changed(&at((625.0, 350.0)));
-            mouse.hide_for(0);
-            logic.moved((1.0, 0.0), &at((640.0, 350.0)));
-            mouse.hide_for(SETTLE_NS);
-            logic.moved((1.0, 0.0), &at((655.0, 350.0)));
-            assert_eq!(logic.hold.take(), Some(Hold::Raw), "{how}: the next hide");
+        let mut logic = in_game(&mouse);
+        logic.flags_changed(key(KVK_CONTROL, L_CONTROL));
+        logic.flags_changed(key(KVK_OPTION, L_CONTROL | L_OPTION));
+        logic.flags_changed(key(KVK_COMMAND, L_CONTROL | L_OPTION | L_COMMAND));
+        assert_eq!(logic.hold.take(), Some(Hold::Unlock((600.0, 350.0))));
+        logic.focus_lost();
+        sent(&mut logic);
+        for (n, x) in [(3, 595.0), (20, 610.0), (200, 625.0)] {
+            mouse.hide_for(n * SETTLE_NS);
+            logic.moved((1.0, 0.0), &at((x, 350.0)));
         }
+        assert_eq!(logic.hold.take(), None, "the same hide");
+        assert_eq!(
+            sent(&mut logic),
+            vec![
+                pointer(990, 600, 0),
+                pointer(1020, 600, 0),
+                pointer(1050, 600, 0),
+            ],
+            "every move the tablet's"
+        );
+        mouse.show();
+        logic.cursor_changed(&at((625.0, 350.0)));
+        mouse.hide_for(0);
+        logic.moved((1.0, 0.0), &at((640.0, 350.0)));
+        mouse.hide_for(SETTLE_NS);
+        logic.moved((1.0, 0.0), &at((655.0, 350.0)));
+        assert_eq!(logic.hold.take(), Some(Hold::Raw), "the next hide");
 
-        let mut logic = in_game();
+        let mut logic = in_game(&mouse);
         logic.focus_lost();
         assert_eq!(logic.hold.take(), Some(Hold::Unlock((600.0, 350.0))));
-        logic.button_down(BUTTON_LEFT, 0, &at((600.0, 350.0)));
-        logic.button_up(BUTTON_LEFT, &at((600.0, 350.0)));
-        assert!(logic.capture.is_captured());
         mouse.hide_for(3 * SETTLE_NS);
         logic.moved((1.0, 0.0), &at((595.0, 350.0)));
-        assert_eq!(logic.hold.take(), None, "the next capture's first move");
+        assert_eq!(
+            logic.hold.take(),
+            None,
+            "the first move with the keyboard again"
+        );
         mouse.hide_for(4 * SETTLE_NS);
         logic.moved((1.0, 0.0), &at((610.0, 350.0)));
         assert_eq!(
@@ -2015,6 +2028,150 @@ mod tests {
                 "scroll 256 -3 Changed None (1, 0)",
                 "key 0x4 true"
             ]
+        );
+    }
+
+    /// A guest desktop of two displays in `MODE`, display 1 right of the window's display 0,
+    /// recording what it is told and moving a point across both in that mode's pixels.
+    #[derive(Default)]
+    struct RightOfIt {
+        at: Mutex<Option<(f64, f64)>>,
+        told: Mutex<Vec<String>>,
+    }
+
+    impl RightOfIt {
+        fn told(&self) -> Vec<String> {
+            std::mem::take(&mut *self.told.lock())
+        }
+    }
+
+    impl PointerBeyond for RightOfIt {
+        fn adjoins(&self, _at: (u16, u16), _mode: (u16, u16), outward: (i8, i8)) -> bool {
+            outward == (1, 0)
+        }
+
+        fn leave(&self, at: (u16, u16), _mode: (u16, u16)) -> bool {
+            *self.at.lock() = Some((f64::from(at.0) + 0.5, f64::from(at.1) + 0.5));
+            true
+        }
+
+        fn moved(&self, by: (f64, f64), buttons: u32) -> crate::config::Landed {
+            let mut at = self.at.lock();
+            let Some(point) = at.as_mut() else {
+                return crate::config::Landed::Lost;
+            };
+            *point = (point.0 + by.0, point.1 + by.1);
+            let (x, y) = (point.0.floor() as u16, point.1.floor() as u16);
+            if x < MODE.0 {
+                self.told.lock().push(format!("0 {x},{y} {buttons}"));
+                crate::config::Landed::Here {
+                    at: (x, y),
+                    mode: MODE,
+                }
+            } else {
+                let x = x - MODE.0;
+                self.told.lock().push(format!("1 {x},{y} {buttons}"));
+                crate::config::Landed::Elsewhere
+            }
+        }
+
+        fn come_back(&self) {
+            self.told.lock().push("back".into());
+        }
+
+        fn dropped(&self) {
+            self.told.lock().push("dropped".into());
+        }
+    }
+
+    /// A logic with `desktop` past its image's edges.
+    fn beside(desktop: &Arc<RightOfIt>) -> InputLogic {
+        let mut logic = InputLogic::new(false);
+        let beyond: Arc<dyn PointerBeyond> = desktop.clone();
+        logic.beyond = Some(beyond);
+        logic
+    }
+
+    /// On macOS too, a drag toward the image's edge where the guest's desktop puts another
+    /// display, within reach of it, goes on past it, the host's pointer held still
+    /// ([`Hold::Lock`]: `CGAssociateMouseAndMouseCursorPosition`, its cursor hidden): the events'
+    /// deltas, in points, and its buttons go to the desktop. A move with no button held stays the
+    /// window's. The drag's last button up while away lets the host's pointer go where it is
+    /// ([`Hold::Free`]) and tells the desktop the drag dropped there, which has the window under
+    /// the guest's cursor put the host's pointer over it; the window's next move is sent
+    #[test]
+    fn a_drag_at_a_shared_edge_goes_on_past_it_and_its_end_drops_there() {
+        let desktop = Arc::new(RightOfIt::default());
+        let mut logic = beside(&desktop);
+        logic.moved((1.0, 0.0), &at((1050.0, 350.0)));
+        assert_eq!(logic.hold.take(), None, "no button held: the window's");
+        assert_eq!(sent(&mut logic), vec![pointer(1900, 600, 0)]);
+        logic.button_down(BUTTON_LEFT, 0, &at((1000.0, 350.0)));
+        logic.moved((1.0, 0.0), &at((1040.0, 350.0)));
+        assert_eq!(logic.hold.take(), Some(Hold::Lock));
+        assert!(logic.away.is_away());
+        assert_eq!(sent(&mut logic), vec![pointer(1800, 600, BUTTON_LEFT)]);
+        assert_eq!(desktop.told(), ["0 1880,600 1"]);
+        // The events' deltas, in points: two pixels each. Where AppKit says the pointer is
+        // does not count.
+        logic.moved_away((30.0, 1.0), &at((1040.0, 350.0)));
+        assert_eq!(desktop.told(), ["1 20,602 1"]);
+        logic.button_down(BUTTON_RIGHT, 0, &at((1040.0, 350.0)));
+        logic.button_up(BUTTON_RIGHT, &at((1040.0, 350.0)));
+        assert_eq!(desktop.told(), ["1 20,602 3", "1 20,602 1"]);
+        logic.button_up(BUTTON_LEFT, &at((1040.0, 350.0)));
+        assert_eq!(desktop.told(), ["1 20,602 0", "dropped"]);
+        assert_eq!(logic.hold.take(), Some(Hold::Free));
+        assert!(!logic.away.is_away());
+        assert!(sent(&mut logic).is_empty());
+        logic.moved((1.0, 0.0), &at((600.0, 350.0)));
+        assert_eq!(
+            sent(&mut logic),
+            vec![pointer(1000, 600, 0)],
+            "the guest's cursor is elsewhere: sent"
+        );
+    }
+
+    /// A drag gone past the edge that comes back over the window's display, out of reach of the
+    /// edge, is the window's again, the host's pointer let go over the guest's cursor; one let go
+    /// gives the host's pointer back where it was held: the keyboard lost lifts its button where
+    /// the desktop has the pointer, and ⌃⌥⌘ leaves it held, as on Linux, its end the window's
+    #[test]
+    fn a_drag_past_the_edge_comes_back_or_is_let_go_where_it_was_held() {
+        let desktop = Arc::new(RightOfIt::default());
+        let mut logic = beside(&desktop);
+        logic.button_down(BUTTON_LEFT, 0, &at((1000.0, 350.0)));
+        logic.moved((1.0, 0.0), &at((1040.0, 350.0)));
+        assert_eq!(logic.hold.take(), Some(Hold::Lock));
+        logic.moved_away((-60.0, 0.0), &at((1040.0, 350.0)));
+        assert_eq!(desktop.told(), ["0 1880,600 1", "0 1760,600 1", "back"]);
+        assert_eq!(logic.hold.take(), Some(Hold::Unlock((980.25, 350.25))));
+        assert!(!logic.away.is_away());
+        logic.moved((1.0, 0.0), &at((1040.0, 350.0)));
+        assert_eq!(logic.hold.take(), Some(Hold::Lock));
+        desktop.told();
+        sent(&mut logic);
+        logic.focus_lost();
+        assert_eq!(desktop.told(), ["0 1880,600 0", "back"]);
+        assert_eq!(logic.hold.take(), Some(Hold::Unlock((1040.0, 350.0))));
+        assert!(!logic.away.is_away());
+        assert!(sent(&mut logic).is_empty());
+
+        let mut logic = beside(&desktop);
+        logic.button_down(BUTTON_LEFT, 0, &at((1000.0, 350.0)));
+        logic.moved((1.0, 0.0), &at((1040.0, 350.0)));
+        assert_eq!(logic.hold.take(), Some(Hold::Lock));
+        desktop.told();
+        logic.flags_changed(key(KVK_CONTROL, L_CONTROL));
+        logic.flags_changed(key(KVK_OPTION, L_CONTROL | L_OPTION));
+        logic.flags_changed(key(KVK_COMMAND, L_CONTROL | L_OPTION | L_COMMAND));
+        assert_eq!(desktop.told(), ["back"], "the chord");
+        assert_eq!(logic.hold.take(), Some(Hold::Unlock((1040.0, 350.0))));
+        assert!(!logic.away.is_away());
+        logic.button_up(BUTTON_LEFT, &at((1040.0, 350.0)));
+        assert!(
+            desktop.told().is_empty(),
+            "the button's end is the window's"
         );
     }
 }

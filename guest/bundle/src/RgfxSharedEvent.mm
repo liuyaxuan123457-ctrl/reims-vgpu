@@ -31,8 +31,9 @@ RGFX_LOG_UNRECOGNIZED
 
 namespace {
 // This process's events by their ports, so an event made from one of them here is its alias:
-// weak, each removed as its event goes.
-std::mutex gPortsLock;
+// weak, each removed as its event goes. The lock is never destroyed: an event may go while the
+// process exits.
+std::mutex &gPortsLock = *new std::mutex();
 NSMapTable<NSNumber *, RgfxSharedEvent *> *gPorts;
 
 void rgfxNamePort(mach_port_t port, RgfxSharedEvent *event)
@@ -397,7 +398,7 @@ bool rgfxSendRightOnly(mach_port_t port)
 }
 
 // NO: the event's value is never rolled back, as Metal's base shared event answers, which
-// neither x86 Mac's overrides (read from code; measured on the AMD 5300M and the Intel 630,
+// neither x86 Mac's overrides (measured on the AMD 5300M and the Intel 630,
 // %spi-answers).
 - (BOOL)supportsRollback
 {

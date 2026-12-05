@@ -147,17 +147,19 @@ class ReimsGraphics;
 bool rgfxSurfaceLocksForget(void *cache, void *surface, UInt64 offset, bool releasing,
                             bool blockWired, void **wire = nullptr);
 // The surface `surface` of device cache `cache` (rgfxSurfaceLocksAttach), IOSurfaceID
-// `surfaceId`, has its block at `offset` cached (RgfxSurfaceCaches.hpp), the block's first page
-// mapped at `header`, which the kext keeps (and releases once the surface is cached no more) to
-// write its CPU generation at `genOffset`, 0 from here, and its clients at
-// kRgfxSurfaceClientsOffset, its count now from here (rgfxCacheNoteClients). The surface's
+// `surfaceId`, has its block at `offset` cached (RgfxSurfaceCaches.hpp), the block's header span
+// and hold page mapped at `header`, which the kext keeps (and releases once the surface is cached
+// no more) to write its CPU generation at `genOffset`, 0 from here, its hold word at
+// `holdOffset` (rgfxSurfaceHoldFrom), 0 from here, and its clients at kRgfxSurfaceClientsOffset,
+// its count now from here (rgfxCacheNoteClients). The surface's
 // memory is wired until then. Where the surface's previous block is cached still, a let-go's
 // attach of its pages in flight, waits for the answer first, as a lock does, with no deadline,
 // ending at `accel`'s device's stop or the thread's abort; a previous block's release
 // unanswered is the ask's to wait for (rgfxSurfaceCacheAwaitWriteBack), and goes on at once.
 // False, `header` the caller's and the table as it was, where it cannot be.
 bool rgfxSurfaceCacheAdd(RgfxAccelerator *accel, void *cache, void *surface, UInt64 offset,
-                         uint32_t surfaceId, IOMemoryMap *header, UInt32 genOffset);
+                         uint32_t surfaceId, IOMemoryMap *header, UInt32 genOffset,
+                         UInt64 holdOffset);
 // Whether the pages of IOSurface `surface` are still to take a write-back: a cached block of it
 // went, and the host copies its cache into them before it answers the block's release
 // (rgfxCacheWritingBack). Takes the locks' lock alone, which may be under the contexts' lock.
@@ -247,6 +249,12 @@ void rgfxSurfaceLocksStopped();
 // The IOSurface of ID `surfaceId` that `task` may see, retained, or null. Under no lock of the
 // kext's: it calls into IOSurface (the contexts' lock order, RgfxAcceleratorContexts.cpp).
 OSObject *rgfxSurfaceLocksLookup(RgfxAccelerator *accel, task_t task, uint32_t surfaceId);
+// IOSurfaceRoot, found at the first call (the accelerator ID of the kext's caches for CPU locks
+// is its), or null where there is none. Under no lock of the kext's.
+void *rgfxSurfaceLocksRoot(RgfxAccelerator *accel);
+// The device stopped (RgfxSharedTextures.cpp): the host forgot every shared texture's name at its
+// reset, so the kext lets go of its tokens, on the sweep's thread call.
+void rgfxSharedTexturesStopped();
 // Whether this release's IOSurface exports its unlock seed (rgfxIOSurfaceUnlockSeed).
 bool rgfxSurfaceUnlockSeedExported();
 // The lock seed and the unlock seed of the IOSurface of ID `surfaceId` that `task` may see
@@ -289,8 +297,8 @@ enum RgfxDeferAnswer {
 // For the new deferred block at `offset` of surface `surface` (retained by its entry), IOSurfaceID
 // `surfaceId`, made by context `context`, its holders mapping `size` bytes and the plane `length`:
 // makes the surface's device cache with the kext's control function, and records the block
-// cached and gating (RgfxSurfaceCaches.hpp), the block's first page mapped at `header`, which the
-// table keeps, its memory retained but not wired; then reads whether the surface is fresh, under
+// cached and gating (RgfxSurfaceCaches.hpp), the block's header span and hold page mapped at
+// `header` (its hold word at rgfxSurfaceHoldFrom(`size`)), which the table keeps, its memory retained but not wired; then reads whether the surface is fresh, under
 // a read-only lock of it. Where the ask listed the surface's `resident` pages (null for none) and
 // `task` maps the surface at `address`, a surface fresh but for those, proven
 // (RgfxDeferCarry.hpp), is fresh too: their wire, prepared with no fault under the read, is kept
@@ -364,6 +372,7 @@ public:
 	// IOService
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
+	void free() override;
 
 	// Our own user client: the region-map + doorbell transport the bundle opens.
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
@@ -443,6 +452,30 @@ public:
 	UInt64 takeSharedEventName();
 	void unnameSharedEvent(UInt64 name);
 
+	// Shared textures (RgfxSharedTextureNames.hpp, RgfxSharedTextures.cpp): the export of the
+	// caller's shared texture `objId` by its token, the IOSurface `surfaceId` that `task` holds,
+	// posted through `client` (its SHARED_TEXTURE_NAME of a name unique from the kext's start, the
+	// device's status in `*status`), and the import of the texture a token names as the caller's
+	// new texture `objId` at resource id `resourceId` (its SHARED_TEXTURE_IMPORT, the status and
+	// the texture's descriptor in `*status` and `*desc`); each returns as
+	// kRgfxAccelMethodSharedTextureExport and Import say (RgfxUserClientABI.hpp). Each calls into
+	// IOSurface, so under no lock of the kext's. A name's SHARED_TEXTURE_UNNAME, posted once its
+	// token is held by nothing but the kext, waiting for no answer; the exports refused for want of
+	// room in the table, since the kext's start; and the device's FEATURES_EXT.
+	IOReturn exportSharedTexture(RgfxAcceleratorUserClient *client, task_t task, UInt64 ctx,
+	                             UInt64 objId, UInt32 surfaceId, UInt32 *status);
+	IOReturn importSharedTexture(RgfxAcceleratorUserClient *client, task_t task, UInt64 ctx,
+	                             UInt64 objId, UInt64 resourceId, UInt32 surfaceId,
+	                             UInt32 *status, RgfxTextureDescriptor *desc);
+	void unnameSharedTexture(UInt64 name);
+	static UInt64 sharedTextureRefusals();
+	uint32_t featureExt() const;
+	// Whether the framebuffer took SURFACE_HOLD in DRIVER_FEATURES_EXT as it started the device
+	// (RgfxSurfaceHold.hpp): a read-write lock of a cached surface then waits while its block's
+	// hold word is raised, and a texture over a pages buffer may be posted answered. Read once
+	// the first context opens, from the register before that.
+	bool surfaceHold() const;
+
 	// The framebuffer on our PCI device (ReimsGraphics), retained for the caller, or nullptr
 	// before it is attached. A lookup that finds it names this accelerator on it by its path as
 	// it stands (IOAccelTypes), as a display pipe's accelerator does; the first that finds it
@@ -469,14 +502,22 @@ public:
 	// next boot.
 	void settleBundle();
 
-	// The processes' contexts (RgfxAcceleratorContexts.cpp). A context number is handed out once
-	// (from 1); a run of units of the GPU-address space (RgfxContextSlots.hpp), `*units` from
+	// The processes' contexts (RgfxAcceleratorContexts.cpp). A context number below 2^24, in turn
+	// from 1 (RgfxContextNumbers.hpp), held until both its close is answered OK (closeContext,
+	// or a late close's answer) and its client is freed (dropContextNumber); a run of units of
+	// the GPU-address space (RgfxContextSlots.hpp), `*units` from
 	// `*first`, is held until the close: the units a context holds, or RGFX_CONTEXT_VA_SPAN's
 	// for a bundle that takes no span from the kext (`oldSpan`). WindowServer's
 	// (`windowServer`) may take the last units free. kIOReturnNoResources where no run is free,
 	// kIOReturnNotReady where the framebuffer has not started (framebufferStarted), taking none.
+	// kIOReturnNoResources too where every number is held, taking none.
 	IOReturn openContext(UInt32 *context, bool oldSpan, bool windowServer, UInt32 *first,
 	                     UInt32 *units);
+	// Drops the hold of context number `context` its client had, at the client's free: no call
+	// of the client's is in flight from then on, so none posts a message of the context, and
+	// the number is given out again once its close's hold is dropped too. Static, as the
+	// contexts' state is the kernel's, and a client is freed after the accelerator's stop too.
+	static void dropContextNumber(UInt32 context);
 	// How a context's close ended (closeContext).
 	enum CloseAnswer {
 		// Answered OK in time: the device holds nothing of the context, and every command
@@ -755,9 +796,14 @@ private:
 	                     OSDictionary *properties, IOUserClient **handler);
 	UInt32 readRegister(UInt32 offset) const;
 	void writeRegister(UInt32 offset, UInt32 value);
-	void teardown();
 	// Starts the bundle's check (settleBundle); false where it cannot.
 	bool watchBundle();
+	// Tells the host, once a boot, what the settling connection found of the bundle (GUEST_BUNDLE,
+	// design.md, "The guest's bundle, told to the host"): `found`, an RGFX_GUEST_BUNDLE_*, the
+	// wire version another version's bundle's marker names, `version` (0 for none), and
+	// RgfxGate's pass, `pass`, an RgfxGatePass (RgfxBundlePaths.hpp), with the number its pass
+	// published.
+	void tellBundle(uint32_t found, unsigned version, unsigned pass);
 	// Names the GPU's PCI provider GFX0, as AMD Macs do, so AppleGVA's video routing finds it
 	// (its definition says what breaks without it); a no-op where another device is named GFX0.
 	void nameProviderForVideo();

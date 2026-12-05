@@ -19,18 +19,39 @@
 //! of whole alignments alone, its luma plane at the dma-buf's first byte and
 //! its chroma plane whole rows after it ([`ImportWrite::whole_rows`]), each
 //! strip but the last is a multiple of the rows after which a luma row
-//! starts a page again, so that every strip's luma plane starts its dma-buf
-//! as the buffer's first does. The import is kept by the mapping's identity
+//! starts a page again, and of twice those after which a chroma row does, so
+//! that every strip's luma plane starts its dma-buf and its chroma plane a
+//! page, as the buffer's do (`whole_rows_unit`). The import is kept by the mapping's identity
 //! in core's [`DeviceImports`] until the mapping goes, and runs on the one
 //! video-processing context of its frame's size ([`Contexts`]), which every
-//! import of the size shares: made with the size's first import, and
-//! destroyed with its last. A driver's first run on a context costs it a few
-//! milliseconds its later runs do not, and a guest's decoder makes a new pool
-//! of buffers for each stream: measured on the Radeon 780M (radeonsi, Mesa
-//! 26.2.6, 2026-11-19, the start of three streams in Safari), a new import's
-//! first run was issued in 5.3 ms at the median on a context of its own, 43
-//! of them, against 94 us on its size's shared one; later runs took 81 and
-//! 88 us.
+//! import of the size shares: made with the size's first import, and kept past
+//! its last by the imports' table. The table keeps the contexts of the
+//! [`KEPT_CONTEXTS`] sizes imported last, 4, at most that many at once beside
+//! those imports hold: a size imported again moves to the back, and a size
+//! imported past them pushes out the one imported longest ago, destroyed where
+//! no import holds it. The table goes with the backend's imports, which the
+//! VA-API arm holds, so as the arm is torn down. No time bounds it: the
+//! decoder cache's idle epoch, which keeps decoders' contexts, is Windows'
+//! alone, where no import is made (below). Four kept contexts, each run once,
+//! freed none of the process's GPU memory as they went by radeonsi's fdinfo
+//! (**measured** on the Radeon 780M, Mesa 26.2.6, 2026-12-03, m3-max-83634),
+//! and 7,244 KiB of i915's `drm-total-system0`, 28 KiB of it resident, by
+//! iHD's: about 1.8 MiB a context (**measured** on the Iris Xe of a Core i9
+//! 13900H, intel-media-driver 26.3.5, 2026-12-03, m3-max-83635). A driver's
+//! first run on a context costs it a few milliseconds its later
+//! runs do not, and a guest's decoder makes a new pool of buffers for each
+//! stream: measured on the Radeon 780M (radeonsi, Mesa 26.2.6, 2026-11-19, the
+//! start of three streams in Safari), a new import's first run was issued in
+//! 5.3 ms at the median on a context of its own, 43 of them, against 94 us on
+//! its size's shared one; later runs took 81 and 88 us. A guest's previews
+//! make one short session after another, each with buffers of its own, whose
+//! imports go with it: with each size's context destroyed with its last
+//! import, the one picture of each session of a 400x258 HEVC movie's
+//! thumbnail ran on a new context, its run's `vaEndPicture` taking 4.83 to
+//! 6.14 ms of the 5.54 to 6.83 ms from the frame's take to its signal, 12
+//! sessions 80 ms to 5.3 s apart (**measured** on the Radeon 780M, Mesa
+//! 26.2.6, 2026-12-03, m3-max-83333). On Windows, which lends no dma-buf, no
+//! import is made, and so no context.
 //! Each frame is then one run a strip, from the decode surface's rows into
 //! it, and their syncs: the staged copy back's run, into the guest's pages
 //! instead of ours. The runs are issued right behind the frame's decode,
@@ -77,8 +98,11 @@
 //! frame fails as a malfunction, never declined to the CPU's copy, which
 //! would write the buffer too, and the import is kept until the GPU is done
 //! with each strip. The frame's pool is stalled with it
-//! (`super::surface`).
+//! (`super::surface`). For the same reason, a frame whose run into a strip
+//! fails to issue is declined only once the runs into the strips before it
+//! are done, or fails with them past the deadline.
 
+use std::collections::VecDeque;
 #[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::{Arc, Weak};
@@ -89,6 +113,7 @@ use crate::core::device_memory::{DeviceImports, DeviceMemory, GuestTarget, Targe
 use crate::core::device_memory::{DmaBufError, SurfaceDmaBuf};
 use crate::core::runtime::MonoTime;
 use crate::core::sync::Mutex;
+use crate::video_delay::{self, Delay, Point};
 
 use super::caps::{Config, Context, Entrypoint, Profile};
 use super::display::{Display, Error, check};
@@ -114,40 +139,73 @@ pub(crate) struct GuestImports {
     contexts: Contexts,
 }
 
+/// The most frame sizes whose video-processing contexts the table keeps past
+/// their last import (module docs): the sizes imported last, the one imported
+/// longest ago pushed out past them.
+const KEPT_CONTEXTS: usize = 4;
+
 /// The video-processing contexts a backend's imports run on, one a frame size
-/// (module docs): each import holds its size's, and this table none, so a
-/// context goes with the last import of its size, and holds nothing past
-/// them.
+/// (module docs): each import holds its size's, and the table keeps the
+/// contexts of the [`KEPT_CONTEXTS`] sizes imported last, so that a context
+/// outlives its size's last import until other sizes' imports push it out, or
+/// the backend's imports go.
 #[derive(Default)]
-struct Contexts(Mutex<Vec<SizeContext>>);
+struct Contexts(Mutex<ContextTable>);
+
+#[derive(Default)]
+struct ContextTable {
+    /// Each size's context, while an import or `kept` holds it.
+    held: Vec<SizeContext>,
+    /// The contexts of the sizes imported last, the last at the back.
+    kept: VecDeque<Arc<SharedContext>>,
+}
 
 /// A frame size, and the context its imports hold.
 type SizeContext = ((u32, u32), Weak<SharedContext>);
 
 impl Contexts {
-    /// The context of frames of `size`: the one its imports hold, or a new one
-    /// where none holds one.
+    /// The context of frames of `size`, kept as the size imported last: the
+    /// one its imports or the table hold, or a new one where none holds one.
     fn of(&self, display: &Display, size: (u32, u32)) -> Result<Arc<SharedContext>, Error> {
-        let mut contexts = self.0.lock();
-        contexts.retain(|(_, context)| context.strong_count() > 0);
-        let held = (contexts.iter())
-            .find(|(of, _)| *of == size)
-            .and_then(|(_, context)| context.upgrade());
-        if let Some(context) = held {
-            return Ok(context);
-        }
-        let context = Arc::new(SharedContext::new(display, size)?);
-        contexts.push((size, Arc::downgrade(&context)));
+        let (context, gone) = {
+            let mut table = self.0.lock();
+            table.held.retain(|(_, context)| context.strong_count() > 0);
+            let held = (table.held.iter())
+                .find(|(of, _)| *of == size)
+                .and_then(|(_, context)| context.upgrade());
+            let context = match held {
+                Some(context) => context,
+                None => {
+                    let context = Arc::new(SharedContext::new(display, size)?);
+                    table.held.push((size, Arc::downgrade(&context)));
+                    context
+                }
+            };
+            let gone = keep_last(&mut table.kept, &context, KEPT_CONTEXTS);
+            (context, gone)
+        };
+        // A context pushed out that no import holds is destroyed here, past the
+        // table's lock.
+        drop(gone);
         Ok(context)
     }
 
-    /// How many contexts imports hold.
+    /// How many contexts imports or the table hold.
     #[cfg(test)]
     fn held(&self) -> usize {
-        (self.0.lock().iter())
+        (self.0.lock().held.iter())
             .filter(|(_, context)| context.strong_count() > 0)
             .count()
     }
+}
+
+/// Puts `item` at the back of `kept`, once, and takes out the ones at the front
+/// past `most`.
+fn keep_last<T>(kept: &mut VecDeque<Arc<T>>, item: &Arc<T>, most: usize) -> Vec<Arc<T>> {
+    kept.retain(|other| !Arc::ptr_eq(other, item));
+    kept.push_back(Arc::clone(item));
+    let over = kept.len().saturating_sub(most);
+    kept.drain(..over).collect()
 }
 
 /// A video-processing context on no surface, which runs into any import of its
@@ -211,6 +269,7 @@ pub struct PackedTarget<'a> {
     plane: TargetPlane,
     width: u32,
     height: u32,
+    padding_unobserved: bool,
 }
 
 impl std::fmt::Debug for PackedTarget<'_> {
@@ -221,6 +280,7 @@ impl std::fmt::Debug for PackedTarget<'_> {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("plane", &self.plane)
+            .field("padding_unobserved", &self.padding_unobserved)
             .finish()
     }
 }
@@ -265,7 +325,17 @@ impl<'a> PackedTarget<'a> {
             },
             width,
             height,
+            padding_unobserved: false,
         })
+    }
+
+    /// The same target, the bytes of each row past its pixels, up to its pitch, the host's and
+    /// read by no one, as [`GuestTarget::with_padding_unobserved`] says of a guest target's.
+    pub fn with_padding_unobserved(self) -> Self {
+        Self {
+            padding_unobserved: true,
+            ..self
+        }
     }
 
     /// Its width in pixels.
@@ -293,6 +363,9 @@ pub(crate) struct ImportPlanes<'a> {
     /// Luma, or the packed pixels.
     first: TargetPlane,
     chroma: Option<TargetPlane>,
+    /// Whether the bytes of its rows past their samples are the host's and read by no one
+    /// ([`GuestTarget::with_padding_unobserved`]).
+    padding_unobserved: bool,
 }
 
 impl<'a> From<&GuestTarget<'a>> for ImportPlanes<'a> {
@@ -303,6 +376,7 @@ impl<'a> From<&GuestTarget<'a>> for ImportPlanes<'a> {
             size: (target.width(), target.height()),
             first: luma,
             chroma: Some(chroma),
+            padding_unobserved: target.padding_unobserved(),
         }
     }
 }
@@ -314,6 +388,7 @@ impl<'a> From<&PackedTarget<'a>> for ImportPlanes<'a> {
             size: (target.width, target.height),
             first: target.plane,
             chroma: None,
+            padding_unobserved: target.padding_unobserved,
         }
     }
 }
@@ -441,6 +516,62 @@ pub(crate) fn write_packed(
     )
 }
 
+/// Why `write`, the driver's, declines rows of `samples` bytes of samples into `target`'s
+/// planes (a 4:2:0 frame's chroma rows as long as its luma's), or `None` where it writes them. A
+/// driver that writes rows of whole alignments alone ([`ImportWrite::whole_rows`], iHD's) writes
+/// a row whose samples are not whole alignments out to its next whole alignment, the bytes past
+/// the samples zeroed (`super::import_check`'s module doc): into the row's padding, which in a
+/// guest's buffer is the guest's to read. So only a target whose padding is the host's and read
+/// by no one ([`GuestTarget::with_padding_unobserved`]) takes such rows, and only where each of
+/// its planes' pitches holds a row so written.
+fn rows_declined(write: ImportWrite, target: &ImportPlanes<'_>, samples: usize) -> Option<String> {
+    let alignment = write.alignment;
+    if !write.whole_rows || samples.is_multiple_of(alignment) {
+        return None;
+    }
+    let written = samples.checked_next_multiple_of(alignment);
+    let held = |plane: &TargetPlane| written.is_some_and(|written| written <= plane.bytes_per_row);
+    if target.padding_unobserved && target.each().all(held) {
+        return None;
+    }
+    Some(format!(
+        "rows of {samples} bytes of samples: the driver writes rows of whole {alignment} bytes \
+         alone"
+    ))
+}
+
+/// A frame's write by video processing (`write_planes`), in its order: `run` issues the runs
+/// right behind the frame's decode, before the decode is waited for, so that the GPU starts them
+/// as it finishes the decode rather than once the CPU has heard of it, and calls the closure it
+/// is given between their issue and their wait: `sync`, the wait for the decode, which tells
+/// `decoded_now` where the decode is done (from then on the write is the GPU's work alone). The
+/// runs' own wait, before the planes are read, is the one wait `va.h` asks for
+/// (`vaExportSurfaceHandle`: "If the contents of the surface will be read, vaSyncSurface() must
+/// be called before doing so"); it says nothing of a run on another context that reads a surface
+/// whose decode is pending, and the drivers order such a run after the decode. radeonsi's winsys
+/// schedules a submission after the earlier flushed ones on other rings that use a buffer of it
+/// (`RADEON_USAGE_SYNCHRONIZED`, read from Mesa's code), and iHD's runs and radeonsi's read what
+/// the decode wrote (`runs_issued_right_behind_a_decode_write_what_it_decoded`, on an Iris Xe and
+/// a Radeon 780M). The decode's answer, and the runs': a decode that failed is still copied, and
+/// its error is the frame's; where no run is issued, the decode is not waited for here.
+fn runs_behind_the_decode<T>(
+    sync: impl FnOnce() -> Result<(), Error>,
+    run: impl FnOnce(&mut dyn FnMut()) -> T,
+    decoded_now: &mut dyn FnMut(),
+) -> (Result<(), Error>, T) {
+    let mut sync = Some(sync);
+    let mut decoded = Ok(());
+    let ran = run(&mut || {
+        if let Some(sync) = sync.take() {
+            decoded = sync();
+            if decoded.is_ok() {
+                decoded_now();
+            }
+        }
+    });
+    (decoded, ran)
+}
+
 /// [`write()`] and [`write_packed`], once the buffer's format is the frame's.
 fn write_planes(
     frame: &Frame,
@@ -481,11 +612,8 @@ fn write_planes(
     }
     let samples = (usize::try_from(width).unwrap_or(usize::MAX))
         .saturating_mul(format.first_plane_bytes_per_pixel());
-    if write.whole_rows && !samples.is_multiple_of(alignment) {
-        return Ok(declined(format!(
-            "rows of {samples} bytes of samples: the driver writes rows of whole {alignment} \
-             bytes alone"
-        )));
+    if let Some(why) = rows_declined(write, &target, samples) {
+        return Ok(declined(why));
     }
     let rect = frame.rect;
     let (Ok(x), Ok(y), Ok(w), Ok(_)) = (
@@ -520,24 +648,23 @@ fn write_planes(
         Ok(import) => import,
         Err(why) => return Ok(declined(why)),
     };
-    // The runs go to the driver right behind the decode, before it is waited
-    // for, so that the GPU starts them as it finishes the decode rather than
-    // once the CPU has heard of it: the driver orders a run that reads the
-    // decode's surface after the decode
-    // (`runs_issued_right_behind_a_decode_write_what_it_decoded`). The decode
-    // is waited for between their issue and their wait.
+    // The runs go to the driver right behind the decode, and the decode is
+    // waited for between their issue and their wait
+    // ([`runs_behind_the_decode`]).
     let deadline = wait::current(display);
-    let mut decoded = Ok(());
-    let ran = import.run(frame.surface.id(), x, y, w, deadline, || {
-        decoded = frame.surface.sync_by(deadline);
-        if decoded.is_ok() {
-            decoded_now();
-        }
-    });
+    let delay = video_delay::at(Point::WriteWait);
+    let (decoded, ran) = runs_behind_the_decode(
+        || frame.surface.sync_by(deadline),
+        |issued: &mut dyn FnMut()| {
+            import.run(frame.surface.id(), x, y, w, (deadline, delay), issued)
+        },
+        decoded_now,
+    );
     if let Err(Error::Stalled(_)) = &ran {
         let works = import.works();
         let held = Arc::clone(&import);
-        wait::keep(display, "a stalled write into a guest buffer", works, held);
+        let what = "a stalled write into a guest buffer";
+        wait::keep_delayed(display, what, works, held, delay);
     }
     // The decode: a failure here is the frame's, as a read back's would be,
     // whatever the runs behind it wrote.
@@ -641,80 +768,127 @@ impl GuestImport {
     /// One run from `source`'s region of `width` columns and the frame's
     /// rows at (`x`, `y`) into each strip, `between` once they are all
     /// issued, then a wait for their dma-bufs' fences and their syncs, until
-    /// `deadline`: then the frame is in the guest's pages. `between` is not
-    /// called where a run's issue fails.
+    /// `deadline`, the runs done no earlier than `delay` (a test's, [`Point::WriteWait`]): then
+    /// the frame is in the guest's pages. Where a run's issue
+    /// fails, `between` is not called and the runs issued before it are
+    /// waited for all the same, its error the answer once they are done, so
+    /// that a frame declined to the CPU's copy has no run of its in flight
+    /// (module docs). A run past the deadline answers [`Error::Stalled`]
+    /// whatever else failed; a wait's other error is the answer once every
+    /// run issued is waited for.
     fn run(
         &self,
         source: ffi::VASurfaceID,
         x: i16,
         y: i16,
         width: u16,
-        deadline: MonoTime,
+        (deadline, delay): (MonoTime, Delay),
         between: impl FnOnce(),
     ) -> Result<(), Error> {
         let Some(shared) = &self.context else {
             return Err(Error::Unsupported("an import with no context".into()));
         };
-        let context = &shared.context;
         let _running = self.running.lock();
         let issue = shared.issue.lock();
+        let mut failed = None;
+        let mut issued = 0;
         for strip in &self.strips {
-            let (Some(top), Ok(rows)) = (
-                i16::try_from(strip.top)
-                    .ok()
-                    .and_then(|top| y.checked_add(top)),
-                u16::try_from(strip.rows),
-            ) else {
-                return Err(Error::Unsupported(
-                    "a strip past a video-processing region".into(),
-                ));
-            };
-            let from = vpp::VARectangle {
-                x,
-                y: top,
-                width,
-                height: rows,
-            };
-            let to = vpp::VARectangle {
-                x: 0,
-                y: 0,
-                width,
-                height: rows,
-            };
-            let mut params = vpp::VAProcPipelineParameterBuffer::zeroed();
-            params.surface = source;
-            params.surface_region = &from;
-            params.output_region = &to;
-            // The same standard and range both sides: a plain copy.
-            params.surface_color_standard = vpp::VAProcColorStandardBT709;
-            params.output_color_standard = vpp::VAProcColorStandardBT709;
-            let buffer = super::buffer::Buffer::with_value(
-                &self.display,
-                context.id,
-                vpp::VAProcPipelineParameterBufferType,
-                &params,
-            )?;
-            super::buffer::render_picture(&self.display, context.id, strip.surface, &[&[&buffer]])?;
+            let issued_now = self.issue(&shared.context, strip, source, (x, y), width);
+            #[cfg(test)]
+            tests::note(if issued_now.is_ok() {
+                "issued"
+            } else {
+                "refused"
+            });
+            if let Err(error) = issued_now {
+                failed = Some(error);
+                break;
+            }
+            issued += 1;
         }
         drop(issue);
-        between();
+        let issued = &self.strips[..issued];
+        if failed.is_none() {
+            between();
+        }
         // The runs' fences, waited for with no lock of the driver's held,
         // so that the display's other calls go on meanwhile (`fence.rs`).
         #[cfg(unix)]
         super::fence::wait_for_writes(
             &**self.display.runtime(),
             deadline,
-            (self.strips.iter()).map(|strip| strip.dma_buf.as_fd()),
+            (issued.iter()).map(|strip| strip.dma_buf.as_fd()),
         );
-        for strip in &self.strips {
-            wait::wait_for(
+        for strip in issued {
+            match wait::wait_for_delayed(
                 &self.display,
                 Work::Surface(strip.surface),
                 deadline,
                 "a write into a guest buffer in time",
-            )?;
+                delay,
+            ) {
+                Ok(()) => {}
+                Err(Error::Stalled(what)) => return Err(Error::Stalled(what)),
+                Err(error) => {
+                    failed.get_or_insert(error);
+                }
+            }
+            #[cfg(test)]
+            tests::note("waited");
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// The run into `strip` from `source`'s region of `width` columns at
+    /// (`x`, `y`) and the strip's rows, issued on `context`.
+    fn issue(
+        &self,
+        context: &Context,
+        strip: &Strip,
+        source: ffi::VASurfaceID,
+        (x, y): (i16, i16),
+        width: u16,
+    ) -> Result<(), Error> {
+        #[cfg(test)]
+        if let Some(error) = tests::refused_issue() {
+            return Err(error);
+        }
+        let (Some(top), Ok(rows)) = (
+            i16::try_from(strip.top)
+                .ok()
+                .and_then(|top| y.checked_add(top)),
+            u16::try_from(strip.rows),
+        ) else {
+            return Err(Error::Unsupported(
+                "a strip past a video-processing region".into(),
+            ));
+        };
+        let from = vpp::VARectangle {
+            x,
+            y: top,
+            width,
+            height: rows,
+        };
+        let to = vpp::VARectangle {
+            x: 0,
+            y: 0,
+            width,
+            height: rows,
+        };
+        let mut params = vpp::VAProcPipelineParameterBuffer::zeroed();
+        params.surface = source;
+        params.surface_region = &from;
+        params.output_region = &to;
+        // The same standard and range both sides: a plain copy.
+        params.surface_color_standard = vpp::VAProcColorStandardBT709;
+        params.output_color_standard = vpp::VAProcColorStandardBT709;
+        let buffer = super::buffer::Buffer::with_value(
+            &self.display,
+            context.id,
+            vpp::VAProcPipelineParameterBufferType,
+            &params,
+        )?;
+        super::buffer::render_picture(&self.display, context.id, strip.surface, &[&[&buffer]])
     }
 }
 
@@ -743,7 +917,8 @@ pub(crate) fn trial(
     let Ok(columns) = u16::try_from(width) else {
         return Err("a trial too wide for a video-processing region".to_owned());
     };
-    match import.run(source.id(), 0, 0, columns, wait::deadline(display), || {}) {
+    let due = (wait::deadline(display), Delay::none());
+    match import.run(source.id(), 0, 0, columns, due, || {}) {
         Ok(()) => Ok(()),
         Err(Error::Stalled(what)) => {
             let works = import.works();
@@ -785,10 +960,11 @@ fn strips(
     let memory = target.memory;
     let first = target.first;
     let count = u32::try_from(count).map_err(|_| refused("too many strips"))?;
-    // With rows of whole alignments, each strip's first plane at a page's start: its rows a
-    // multiple of those after which a row of it starts a page again.
     let unit = if write.whole_rows {
-        u32::try_from(PAGE / gcd(first.bytes_per_row, PAGE)).unwrap_or(u32::MAX)
+        whole_rows_unit(
+            first.bytes_per_row,
+            target.chroma.as_ref().map(|chroma| chroma.bytes_per_row),
+        )
     } else {
         1
     };
@@ -865,6 +1041,25 @@ fn strip_rows(height: u32, count: u32, unit: u32) -> impl Iterator<Item = (u32, 
     (0..height)
         .step_by(usize::try_from(each).unwrap_or(usize::MAX))
         .map(move |top| (top, each.min(height - top)))
+}
+
+/// The rows a strip but the last is a multiple of where the driver writes rows of whole
+/// alignments ([`ImportWrite::whole_rows`]), of a luma plane of `luma` bytes a row and a 4:2:0
+/// chroma plane of `chroma` (or none): rows after which a luma row starts a page again, so that
+/// each strip's luma plane starts a page, as the buffer's first does; and, with a chroma plane,
+/// twice the rows after which a chroma row does, as a strip's chroma starts half its luma's rows
+/// in, so that each strip's chroma plane starts a page too, as the buffer's does. A strip whose
+/// chroma started inside a page would lie in its dma-buf that far past the luma's pages, not
+/// whole rows after the luma, and the driver would write none of the frame: at rows of 3840, 16
+/// luma rows start a page again but 8 chroma rows end half a page in.
+fn whole_rows_unit(luma: usize, chroma: Option<usize>) -> u32 {
+    let rows = |pitch: usize| PAGE / gcd(pitch, PAGE);
+    let luma = rows(luma);
+    let unit = chroma.map_or(luma, |chroma| {
+        let chroma = 2 * rows(chroma);
+        luma / gcd(luma, chroma) * chroma
+    });
+    u32::try_from(unit).unwrap_or(u32::MAX)
 }
 
 /// The greatest common divisor of `a` and `b`.
@@ -1040,7 +1235,99 @@ impl Strip {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+
     use super::*;
+
+    thread_local! {
+        /// Set by a test: the issue of a strip's run, counted from 0 on its
+        /// thread ([`RAN`]'s), that is refused.
+        static REFUSED_ISSUE: Cell<Option<usize>> = const { Cell::new(None) };
+
+        /// What [`GuestImport::run`] did on a test's thread, in order: each
+        /// strip's run issued or refused, and each run waited for.
+        static RAN: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Notes `what` a run did, on this thread ([`RAN`]).
+    pub(super) fn note(what: &'static str) {
+        RAN.with_borrow_mut(|ran| ran.push(what));
+    }
+
+    /// The error of the issue about to be made, where it is the one this
+    /// thread's test refuses ([`REFUSED_ISSUE`]).
+    pub(super) fn refused_issue() -> Option<Error> {
+        let at = RAN.with_borrow(|ran| ran.iter().filter(|&&what| what != "waited").count());
+        (REFUSED_ISSUE.get() == Some(at))
+            .then(|| Error::Unsupported(format!("a test refused the issue of run {at}")))
+    }
+
+    /// The table keeps the contexts of the sizes imported last, each once, the
+    /// one imported longest ago pushed out past the most; the ones it keeps go
+    /// as it goes.
+    #[test]
+    fn the_contexts_kept_are_the_sizes_imported_last_until_the_table_goes() {
+        let sizes: Vec<Arc<(u32, u32)>> = (1..=6).map(|n| Arc::new((n * 16, n * 16))).collect();
+        let mut kept = VecDeque::new();
+        for size in &sizes[..4] {
+            assert!(keep_last(&mut kept, size, KEPT_CONTEXTS).is_empty());
+        }
+        // The first size again: kept once, now the last imported.
+        assert!(keep_last(&mut kept, &sizes[0], KEPT_CONTEXTS).is_empty());
+        assert_eq!(kept.len(), KEPT_CONTEXTS);
+        let gone = keep_last(&mut kept, &sizes[4], KEPT_CONTEXTS);
+        assert_eq!(gone.len(), 1);
+        assert!(
+            Arc::ptr_eq(&gone[0], &sizes[1]),
+            "the one imported longest ago"
+        );
+        let order: Vec<_> = kept.iter().map(|size| **size).collect();
+        assert_eq!(order, [*sizes[2], *sizes[3], *sizes[0], *sizes[4]]);
+        let weak = Arc::downgrade(&sizes[5]);
+        assert!(keep_last(&mut kept, &sizes[5], KEPT_CONTEXTS).len() == 1);
+        drop(sizes);
+        assert!(weak.upgrade().is_some(), "kept past its last other holder");
+        drop(kept);
+        assert!(weak.upgrade().is_none(), "gone with the table");
+    }
+
+    /// Filled past its capacity, the table keeps no more than [`KEPT_CONTEXTS`]
+    /// contexts: each size imported past them pushes out the one imported
+    /// longest ago, and a size imported again moves to the back rather than
+    /// taking a second place, as a list of the sizes in the order last imported
+    /// has them.
+    #[test]
+    fn the_kept_contexts_never_grow_past_the_cap_and_the_oldest_goes() {
+        let count = 3 * KEPT_CONTEXTS;
+        let sizes: Vec<Arc<usize>> = (0..count).map(Arc::new).collect();
+        // Each size in turn, every third followed by the first again.
+        let order = (0..count).flat_map(|n| {
+            let again = (n % 3 == 2).then_some(0);
+            std::iter::once(n).chain(again)
+        });
+        let mut kept = VecDeque::new();
+        let mut last: Vec<usize> = Vec::new();
+        for (step, n) in order.enumerate() {
+            let gone = keep_last(&mut kept, &sizes[n], KEPT_CONTEXTS);
+            last.retain(|&other| other != n);
+            last.push(n);
+            let over = last.len().saturating_sub(KEPT_CONTEXTS);
+            let want_gone: Vec<usize> = last.drain(..over).collect();
+            assert!(
+                kept.len() <= KEPT_CONTEXTS,
+                "step {step}: {} kept",
+                kept.len()
+            );
+            let gone: Vec<usize> = gone.iter().map(|size| **size).collect();
+            assert_eq!(gone, want_gone, "step {step}: the ones gone");
+            let held: Vec<usize> = kept.iter().map(|size| **size).collect();
+            assert_eq!(
+                held, last,
+                "step {step}: the ones kept, the last at the back"
+            );
+        }
+        assert_eq!(kept.len(), KEPT_CONTEXTS, "filled");
+    }
 
     /// Strips cover the frame's rows once, top to bottom, each starting and
     /// ending on a chroma row, no more of them than asked for
@@ -1095,6 +1382,192 @@ mod tests {
         assert_eq!(gcd(1344, PAGE), 64);
     }
 
+    /// A driver that writes rows of whole alignments alone (iHD's) is given rows of samples that
+    /// are not whole alignments only in a target whose rows' padding no one reads, and only where
+    /// each plane's pitch holds a row written out to its next alignment ([`rows_declined`]): a
+    /// guest's buffer is declined them, the GPU copier's scratch and the XYUV route's take them.
+    /// Rows of whole alignments, and a driver that writes any rows, go into either.
+    #[test]
+    fn rows_written_out_to_whole_alignments_go_only_into_padding_no_one_reads() {
+        use crate::core::device_memory::{MemoryIdentity, MemoryLife};
+        use crate::core::fourcc::FourCc;
+        use crate::core::surfaces::{PlaneLayout, SurfaceLayout};
+
+        struct Bytes(MemoryLife, usize);
+        impl DeviceMemory for Bytes {
+            fn identity(&self) -> MemoryIdentity {
+                self.0.identity()
+            }
+            fn length(&self) -> usize {
+                self.1
+            }
+        }
+        let memory = Bytes(MemoryLife::new(), 1 << 23);
+        // A 1366x766 picture's 4:2:0 planes at one pitch, the chroma's whole rows after the
+        // luma's, as the GPU copier lays out its scratch.
+        let nv12 = |format: &[u8; 4], pitch: usize| SurfaceLayout {
+            pixel_format: FourCc::new(*format),
+            width: 1366,
+            height: 766,
+            planes: vec![
+                PlaneLayout {
+                    offset: 0,
+                    bytes_per_row: pitch,
+                    width: 1366,
+                    height: 766,
+                },
+                PlaneLayout {
+                    offset: pitch * 766,
+                    bytes_per_row: pitch,
+                    width: 683,
+                    height: 383,
+                },
+            ],
+            bytes_per_row: 0,
+        };
+        let target = |format: &[u8; 4], pitch: usize| {
+            GuestTarget::new(&nv12(format, pitch), &memory).expect("a target")
+        };
+        let whole_rows = ImportWrite {
+            alignment: 64,
+            whole_rows: true,
+        };
+        let declined = |write: ImportWrite, target: &GuestTarget<'_>, samples: usize| {
+            rows_declined(write, &ImportPlanes::from(target), samples)
+        };
+        let guests = "rows of 1366 bytes of samples: the driver writes rows of whole 64 bytes \
+                      alone";
+
+        // A guest's buffer: the padding is the guest's to read.
+        assert_eq!(
+            declined(whole_rows, &target(b"420v", 1536), 1366).as_deref(),
+            Some(guests)
+        );
+        // The host's scratch at the GPU copier's pitch, the even width's bytes rounded up to 256:
+        // rows written out to 1408 bytes fit, 8-bit and 10-bit.
+        let scratch = target(b"420v", 1536).with_padding_unobserved();
+        assert_eq!(declined(whole_rows, &scratch, 1366), None);
+        let scratch_10 = target(b"x420", 3072).with_padding_unobserved();
+        assert_eq!(declined(whole_rows, &scratch_10, 2732), None);
+        // A pitch that holds the samples and not the row written out past them.
+        let narrow = target(b"420v", 1376).with_padding_unobserved();
+        assert_eq!(declined(whole_rows, &narrow, 1366).as_deref(), Some(guests));
+        // Rows of whole alignments, and a driver that writes any rows: anywhere.
+        assert_eq!(declined(whole_rows, &target(b"420v", 1536), 1344), None);
+        assert_eq!(
+            declined(ImportWrite::at(64), &target(b"420v", 1536), 1366),
+            None
+        );
+
+        // XYUV's packed pixels, four bytes each: 5464 bytes a row, written out to 5504.
+        let packed = |pitch: usize| PackedTarget::new(&memory, 0, pitch, (1366, 766)).expect("one");
+        let packed_declined = |target: &PackedTarget<'_>| {
+            rows_declined(whole_rows, &ImportPlanes::from(target), 1366 * 4)
+        };
+        assert!(packed_declined(&packed(5632)).is_some());
+        assert_eq!(
+            packed_declined(&packed(5632).with_padding_unobserved()),
+            None
+        );
+        assert!(packed_declined(&packed(5480).with_padding_unobserved()).is_some());
+    }
+
+    /// Where the driver writes rows of whole alignments, every strip of a 4:2:0 frame starts its
+    /// chroma plane's rows at a page as well as its luma's ([`whole_rows_unit`]), at the pitches
+    /// a guest's buffers have, in any count of strips; at rows of 3840 that takes 32 rows, where
+    /// the luma alone takes 16.
+    #[test]
+    fn strips_of_whole_rows_start_their_chroma_rows_at_a_page_too() {
+        for pitch in [1920, 2048, 2176, 2560, 3840, 3904, 4096, 7680, 1344] {
+            let unit = whole_rows_unit(pitch, Some(pitch));
+            for count in 1..=8 {
+                for height in [1080, 2160, 4320] {
+                    for (top, rows) in strip_rows(height, count, unit) {
+                        let what = format!("rows of {pitch} in {count} strips of {height}");
+                        assert_eq!(top as usize * pitch % PAGE, 0, "{what}: luma at {top}");
+                        assert_eq!(
+                            top as usize / 2 * pitch % PAGE,
+                            0,
+                            "{what}: chroma at {top}"
+                        );
+                        assert_eq!(rows % 2, 0, "{what}: whole chroma rows");
+                    }
+                }
+            }
+        }
+        assert_eq!(whole_rows_unit(3840, None), 16);
+        assert_eq!(whole_rows_unit(3840, Some(3840)), 32);
+        assert_eq!(whole_rows_unit(4096, Some(4096)), 2);
+    }
+
+    /// A frame's runs are issued right behind its decode ([`runs_behind_the_decode`]): the runs'
+    /// issue, then the wait for the decode, then the word that the decode is done, then the runs'
+    /// wait. A decode that failed is copied all the same, with no word, and its error is the
+    /// frame's; where no run is issued, the decode is not waited for.
+    #[test]
+    fn a_frames_runs_are_issued_before_its_decode_is_waited_for() {
+        use std::cell::RefCell;
+
+        let calls = RefCell::new(Vec::new());
+        let note = |what: &'static str| calls.borrow_mut().push(what);
+        let run = |issued: &mut dyn FnMut()| {
+            note("runs issued");
+            issued();
+            note("runs waited for");
+            7
+        };
+        let mut told = || note("decoded now");
+        let (decoded, ran) = runs_behind_the_decode(
+            || {
+                note("decode waited for");
+                Ok(())
+            },
+            run,
+            &mut told,
+        );
+        assert!(decoded.is_ok());
+        assert_eq!(ran, 7);
+        assert_eq!(
+            *calls.borrow(),
+            [
+                "runs issued",
+                "decode waited for",
+                "decoded now",
+                "runs waited for"
+            ]
+        );
+        calls.borrow_mut().clear();
+        let (decoded, ran) = runs_behind_the_decode(
+            || {
+                note("decode waited for");
+                Err(Error::Unsupported("the decode failed".into()))
+            },
+            run,
+            &mut told,
+        );
+        assert!(decoded.is_err());
+        assert_eq!(ran, 7);
+        assert_eq!(
+            *calls.borrow(),
+            ["runs issued", "decode waited for", "runs waited for"]
+        );
+        calls.borrow_mut().clear();
+        let (decoded, ran) = runs_behind_the_decode(
+            || {
+                note("decode waited for");
+                Ok(())
+            },
+            |_: &mut dyn FnMut()| {
+                note("no run issued");
+                8
+            },
+            &mut told,
+        );
+        assert!(decoded.is_ok());
+        assert_eq!(ran, 8);
+        assert_eq!(*calls.borrow(), ["no run issued"]);
+    }
+
     /// A frame's runs, issued right behind its decode with no wait between them
     /// ([`write`]), write what the read back of the same frame copies once its
     /// decode is done: the driver orders a run that reads a surface after the
@@ -1114,7 +1587,9 @@ mod tests {
         use crate::core::surfaces::{PlaneLayout, SurfaceLayout};
 
         let display = display();
-        let stream = Stream::new(&display);
+        let Some(stream) = Stream::new(&display) else {
+            return;
+        };
         let mut decoder = stream.decoder(&display);
         let writes = GuestWrites::new(&display);
         let (width, height) = (SIZE.0 as usize, SIZE.1 as usize);
@@ -1206,9 +1681,11 @@ mod tests {
     }
 
     /// The imports of one frame size run on one context, made on no surface,
-    /// which goes with the last of them, and another size's on another: each
-    /// import's run writes what its frame decoded, a new context's after the
-    /// old one went as well.
+    /// which is kept past the last of them for the size's next import, until as
+    /// many other sizes as are kept push it out, and another size's on another:
+    /// each import's run writes what its frame decoded, on a kept context as
+    /// well. Prints the process's GPU memory, as the driver's fdinfo counts
+    /// it, as the kept contexts were made and as they went.
     #[test]
     #[cfg(unix)]
     #[ignore = "needs a VA-API driver that decodes H.264 at 4K, on its GPU: run on a VA-API host"]
@@ -1220,7 +1697,9 @@ mod tests {
         use crate::core::surfaces::{PlaneLayout, SurfaceLayout};
 
         let display = display();
-        let stream = Stream::new(&display);
+        let Some(stream) = Stream::new(&display) else {
+            return;
+        };
         let mut decoder = stream.decoder(&display);
         let mut frames = Vec::new();
         for (id, sample) in stream.samples.iter().enumerate() {
@@ -1302,8 +1781,8 @@ mod tests {
                 i16::try_from(frame.rect.y).expect("y"),
             );
             let columns = u16::try_from(layout.width).expect("columns");
-            let deadline = wait::deadline(&display);
-            (import.run(frame.surface.id(), x, y, columns, deadline, || {}))
+            let due = (wait::deadline(&display), Delay::none());
+            (import.run(frame.surface.id(), x, y, columns, due, || {}))
                 .unwrap_or_else(|error| panic!("{what}: the run: {error}"));
             let (w, h) = (layout.width as usize, layout.height as usize);
             let chroma_at = pitch * h;
@@ -1342,16 +1821,207 @@ mod tests {
         check("the first import", &ia, &a);
         check("the second import of its size", &ib, &b);
         check("the other size's import", &ic, &c);
-        drop(ia);
-        assert_eq!(contexts.held(), 2, "an import of the size still holds it");
-        drop(ib);
+        let first = Arc::clone(ia.context.as_ref().expect("a context"));
+        drop((ia, ib));
         assert_eq!(
             contexts.held(),
-            1,
-            "the size's context went with its last import"
+            2,
+            "the size's context kept past its last import"
         );
         let again = import(&a);
-        assert_eq!(contexts.held(), 2);
-        check("an import on the size's new context", &again, &a);
+        assert!(
+            Arc::ptr_eq(again.context.as_ref().expect("a context"), &first),
+            "the size's next import takes its kept context"
+        );
+        check("an import on the size's kept context", &again, &a);
+        drop((again, first));
+        let before = drm_memory();
+        // Imports of as many other sizes as are kept push the size's context out.
+        let others: Vec<_> = (1..=KEPT_CONTEXTS)
+            .map(|n| buffer((1024 + 64 * n as u32, 576)))
+            .collect();
+        let imported: Vec<_> = others.iter().map(&import).collect();
+        for (import, buffer) in imported.iter().zip(&others) {
+            check("another size's import", import, buffer);
+        }
+        assert_eq!(
+            contexts.held(),
+            KEPT_CONTEXTS + 1,
+            "the other size's import still holds its own, and the first size's went"
+        );
+        drop(imported);
+        assert_eq!(
+            contexts.held(),
+            KEPT_CONTEXTS + 1,
+            "the sizes imported last, and the other size's held by its import"
+        );
+        // What the process's GPU memory grew by, as the driver's fdinfo counts it, with the four
+        // sizes' contexts kept, each run once, and their imports gone; what it fell by as the
+        // table went, and the four kept contexts with it, the other size's still held by its
+        // import; and what it fell by as that import and its context went.
+        let kept = drm_memory();
+        drop(contexts);
+        let table_gone = drm_memory();
+        drop(ic);
+        let none = drm_memory();
+        for (key, bytes) in &kept {
+            let at = |memory: &std::collections::BTreeMap<String, u64>| {
+                i128::from(memory.get(key).copied().unwrap_or(0))
+            };
+            eprintln!(
+                "{KEPT_CONTEXTS} kept contexts: {key} grew {} KiB, fell {} KiB as they went, then \
+                 {} KiB as the other size's import and context went",
+                i128::from(*bytes) - at(&before),
+                i128::from(*bytes) - at(&table_gone),
+                at(&table_gone) - at(&none)
+            );
+        }
+    }
+
+    /// The process's GPU memory as each DRM client's fdinfo counts it, in KiB by key
+    /// (`drm-total-*`, `drm-resident-*`), each client once.
+    #[cfg(unix)]
+    fn drm_memory() -> std::collections::BTreeMap<String, u64> {
+        let mut clients = std::collections::BTreeSet::new();
+        let mut sums = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir("/proc/self/fdinfo")
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let Ok(info) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let field = |name: &str| {
+                info.lines()
+                    .find_map(|line| line.strip_prefix(name))
+                    .map(|value| value.trim().to_owned())
+            };
+            let Some(client) = field("drm-client-id:") else {
+                continue;
+            };
+            if !clients.insert(client) {
+                continue;
+            }
+            for line in info.lines() {
+                let Some((key, value)) = line.split_once(':') else {
+                    continue;
+                };
+                if !(key.starts_with("drm-total-") || key.starts_with("drm-resident-")) {
+                    continue;
+                }
+                let kib = value
+                    .trim()
+                    .strip_suffix(" KiB")
+                    .and_then(|n| n.parse::<u64>().ok());
+                if let Some(kib) = kib {
+                    *sums.entry(key.to_owned()).or_insert(0) += kib;
+                }
+            }
+        }
+        sums
+    }
+
+    /// A frame whose run into its second strip fails to issue is declined to
+    /// the CPU's copy only once the run into its first, issued before it, is
+    /// done ([`GuestImport::run`]): that run's wait comes before the decline,
+    /// which gives the issue's error, and the decode is not told done.
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "needs a VA-API driver that decodes H.264 at 4K, on its GPU: run on a VA-API host"]
+    fn a_run_that_fails_to_issue_is_declined_once_the_runs_before_it_are_done() {
+        use super::super::import_check::TrialMemory;
+        use super::super::teardown::{SIZE, Stream, display};
+        use crate::core::fourcc::FourCc;
+        use crate::core::surfaces::{PlaneLayout, SurfaceLayout};
+
+        let display = display();
+        let Some(stream) = Stream::new(&display) else {
+            return;
+        };
+        let mut decoder = stream.decoder(&display);
+        let mut frames = Vec::new();
+        for (id, sample) in stream.samples.iter().enumerate() {
+            frames = decoder
+                .decode(sample, u64::try_from(id).expect("an id"))
+                .expect("a decode");
+            if !frames.is_empty() {
+                break;
+            }
+        }
+        let frame = frames.first().expect("a decoded frame");
+        let format = frame.surface.format();
+        let import_write = display.writes_imports(format).expect("imports written");
+        // Rows of 3840 bytes, a multiple of every alignment a driver's imports
+        // take, and the chroma plane at a page, whole rows after the luma.
+        let pitch = SIZE.0 as usize;
+        let chroma_at = pitch * SIZE.1 as usize;
+        let plane = |offset: usize, w: u32, h: u32| PlaneLayout {
+            offset,
+            bytes_per_row: pitch,
+            width: w,
+            height: h,
+        };
+        let layout = SurfaceLayout {
+            pixel_format: FourCc::new(*b"420v"),
+            width: SIZE.0,
+            height: SIZE.1,
+            planes: vec![
+                plane(0, SIZE.0, SIZE.1),
+                plane(chroma_at, SIZE.0 / 2, SIZE.1 / 2),
+            ],
+            bytes_per_row: 0,
+        };
+        let size = (chroma_at + pitch * SIZE.1 as usize / 2).next_multiple_of(PAGE);
+        let memory = TrialMemory::new(size).expect("the target's memory");
+        let target = GuestTarget::new(&layout, &memory).expect("a target");
+        // The buffer's import in two strips, made before the write asks for it.
+        let imports = imports(&display);
+        let planes = ImportPlanes::from(&target);
+        let import = (imports.imports.get_or_make(
+            &memory.identity(),
+            Variant::of(&planes, format, SIZE),
+            || {
+                let contexts = Some(&imports.contexts);
+                GuestImport::new(
+                    &display,
+                    planes,
+                    format,
+                    SIZE,
+                    import_write,
+                    Some(2),
+                    contexts,
+                )
+            },
+            || "the buffer's mapping went".to_owned(),
+        ))
+        .expect("an import in two strips");
+        assert_eq!(import.strips.len(), 2, "strips");
+        let first = Work::Surface(import.strips[0].surface);
+        drop(import);
+        REFUSED_ISSUE.set(Some(1));
+        RAN.with_borrow_mut(Vec::clear);
+        let mut told = false;
+        let wrote = write(frame, &target, &imports, SIZE, &mut || told = true);
+        let done = first.ask_now(&display);
+        REFUSED_ISSUE.set(None);
+        match wrote.expect("an answer") {
+            DeviceWrite::Declined(why) => assert!(
+                why.contains("a test refused the issue of run 1"),
+                "declined: {why}"
+            ),
+            DeviceWrite::Written => panic!("written, its second strip's run refused"),
+        }
+        assert_eq!(
+            RAN.with_borrow(Vec::clone),
+            ["issued", "refused", "waited"],
+            "the first strip's run waited for before the decline"
+        );
+        assert_eq!(
+            done,
+            Some(ffi::VA_STATUS_SUCCESS),
+            "the first strip's run done at the decline"
+        );
+        assert!(!told, "the decode told done with a run refused");
     }
 }

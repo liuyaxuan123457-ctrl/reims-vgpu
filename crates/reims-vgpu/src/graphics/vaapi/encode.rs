@@ -7,17 +7,22 @@
 //!   it encodes a profile (the VA crate's `encoder_support`), with those profiles, the sizes their
 //!   configs and surfaces give, NV12 sources (and P010 for HEVC Main 10), and the references
 //!   their configs take. Its rate controls ([`encode_caps`]) are those `VAConfigAttribRateControl`
-//!   lists of CQP, CBR and VBR, and no B-frames: the encoder keeps frames in display order. It
-//!   codes a frame in place of the last one (`RGFX_VIDEO_ENCODE_CAP_IN_PLACE`): the VA crate's
-//!   encoder holds its last picture back from its stream until the next frame, and codes the
-//!   frame again in its place (`VideoEncoder::encode_in_place`). A frame coded in place that
-//!   fails, or is refused, starts the stream again: the next frame is an IDR picture.
+//!   lists of CQP, CBR and VBR for any of its profiles, and an encode's settings are held to their
+//!   profile's own as they are checked ([`profile_takes_rate`]); no B-frames: the encoder keeps
+//!   frames in display order. It codes a frame in place of the last one
+//!   (`RGFX_VIDEO_ENCODE_CAP_IN_PLACE`): the VA crate's encoder holds its last picture back from
+//!   its stream until the next frame, and codes the frame again in its place
+//!   (`VideoEncoder::encode_in_place`). A frame coded in place that fails, or is refused, starts
+//!   the stream again: the next frame is an IDR picture.
 //! - **The settings** ([`settings_of`]) map onto the VA crate's: the profile, size and colour; a
 //!   VBR with no peak peaks at 1.05 times its average; `quality` 0 to 100 onto `VAConfigAttribEncQualityRange`'s levels, the fastest to
 //!   1, the best. A change of what makes a new sequence makes a new encoder, whose first access
 //!   unit is a keyframe with its parameter sets; a change of the bitrates, QPs or frame rate goes
 //!   to the encoder from the next frame. `min_qp`, `max_qp` and a change of `quality` alone are
-//!   not taken: the VA crate's encoder has no such setting.
+//!   not taken: the VA crate's encoder has no such setting. An encoder the driver does not make
+//!   fails its frame, and each later frame that carries no settings makes it again until one is
+//!   made, as the guest sends its settings once: a refusal that passes fails the frames up to its
+//!   end alone.
 //! - **A frame** ([`VaFrame`]) reaches the encoder on the session's encode thread one of two
 //!   ways. By the device's GPU, where the session's copies give a filler (`super::GpuCopies`; on
 //!   Linux the rt platform's, `super::fill`, and on Windows none, as rt imports no shared
@@ -27,7 +32,10 @@
 //!   coded size filled as an upload fills it, so the encoder codes the same bytes either way
 //!   (`VideoEncoder::encode_target`). Else, and where the write is declined (said once a
 //!   session, with why, at info), from the source's host bytes, which the VA crate's encoder
-//!   uploads. The session logs at its end how many frames went each way. Its sample, NAL units
+//!   uploads. A write that failed once on the GPU fails its frame, and the session's later
+//!   frames are uploaded: the GPU may write the input still, so the session keeps the filler, and
+//!   the input with it, while it lives, and fills no more frames by it, one filler a session at
+//!   most. The session logs at its end how many frames went each way. Its sample, NAL units
 //!   behind four-byte lengths, is written as Annex B: a keyframe's parameter sets first, from the
 //!   encoder's configuration record (`avcC`, `hvcC`). One that does not fit the capacity is not
 //!   written, and the next frame is made a keyframe.
@@ -65,14 +73,16 @@ use reims_vgpu_video::codec::encode::{
 use reims_vgpu_video::core::backend::BackendError as VideoError;
 use reims_vgpu_video::core::surfaces::PlaneLayout;
 use reims_vgpu_video::paravirt::{Encoder, EncoderConfig, SourceFrame};
-use reims_vgpu_video::vaapi::{Capabilities, Display, EncoderSupport, Target, VideoEncoder};
+use reims_vgpu_video::vaapi::{
+    Capabilities, Display, EncoderSupport, QualityLevel, Target, VideoEncoder,
+};
 use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::sync::Mutex;
 
 use super::super::decode::{GuestEncoder, GuestSource, rate_past_first_frame, same_rate_mode};
 use super::super::video_host::{
     BackendError, EncodeFrame, EncodeSource, Encoded, FrameSource, HostEncodedFrame, HostEncoder,
-    OutputPlane, SourcePlane,
+    OutputPlane, QUALITY_ADJUSTED_CODE, SourcePlane,
 };
 use super::super::vt_encode::{
     buffer_planes, encoders_of, host_planes, quality_percent, source_planes,
@@ -95,15 +105,17 @@ const DEFAULT_FRAME_RATE: FrameRate = FrameRate::new(30, 1);
 /// The four-byte start code each NAL unit of an Annex-B access unit follows.
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 
-/// The wire's profile bit and codec of an encode profile.
-fn wire_profile(profile: EncodeProfile) -> (u32, u32) {
-    match profile {
+/// The wire's profile bit and codec of an encode profile; `None` for HEVC Main 4:2:2 10, which the
+/// wire names no bit for: it is VideoToolbox's paravirtual encoders' alone.
+fn wire_profile(profile: EncodeProfile) -> Option<(u32, u32)> {
+    Some(match profile {
         EncodeProfile::H264ConstrainedBaseline => (RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_H264_BASELINE),
         EncodeProfile::H264Main => (RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_H264_MAIN),
         EncodeProfile::H264High => (RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_H264_HIGH),
         EncodeProfile::HevcMain => (RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_HEVC_MAIN),
         EncodeProfile::HevcMain10 => (RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_HEVC_MAIN_10),
-    }
+        EncodeProfile::HevcMain42210 => return None,
+    })
 }
 
 /// The encode profile of the wire's `profile` bit of `codec`.
@@ -126,7 +138,9 @@ pub(super) fn encode_caps_of(
 ) -> Vec<RgfxVideoCodecCaps> {
     let mut entries: Vec<RgfxVideoCodecCaps> = Vec::new();
     for support in supports {
-        let (codec, bit) = wire_profile(support.profile);
+        let Some((codec, bit)) = wire_profile(support.profile) else {
+            continue;
+        };
         let index = match entries.iter().position(|e| e.codec == codec) {
             Some(index) => index,
             None => {
@@ -188,7 +202,7 @@ pub(super) fn encode_caps(
         return RgfxVideoEncodeCaps::default();
     }
     let rate = (supports.iter())
-        .filter(|s| wire_profile(s.profile).0 == codec.codec)
+        .filter(|s| wire_profile(s.profile).is_some_and(|(c, _)| c == codec.codec))
         .fold(0, |rate, s| rate | s.capabilities.rate_control.unwrap_or(0));
     let mut rate_controls = 0;
     for (va, wire) in [
@@ -206,6 +220,40 @@ pub(super) fn encode_caps(
         flags: RGFX_VIDEO_ENCODE_CAP_IN_PLACE,
         reserved_0c: 0,
     }
+}
+
+/// Whether the config of `profile`, one of `supports`, takes the rate control `settings` ask
+/// for: the entry lists the rate controls any of the codec's configs lists ([`encode_caps`]), but
+/// each profile's encoder is made on its own config, which the VA crate's encoder holds a stream
+/// to as it is made, so an encode's settings are held to it when they are checked, and refused
+/// there, as VideoToolbox refuses a property its encoder does not take as it is set, rather than
+/// failing every frame. A rate held to a hard limit (`RGFX_VIDEO_ENCODE_HARD_LIMIT`) is taken by
+/// a config that codes at a constant QP, whose QP the VA crate's own rate control picks then.
+fn profile_takes_rate(
+    supports: &[EncoderSupport],
+    profile: EncodeProfile,
+    settings: &RgfxVideoEncodeSettings,
+) -> Result<(), String> {
+    let listed = (supports.iter())
+        .find(|s| s.profile == profile)
+        .and_then(|s| s.capabilities.rate_control)
+        .unwrap_or(0);
+    let mode = match settings.rate_control {
+        RGFX_VIDEO_RATE_CQP => VA_RC_CQP,
+        RGFX_VIDEO_RATE_CBR => VA_RC_CBR,
+        RGFX_VIDEO_RATE_VBR => VA_RC_VBR,
+        other => return Err(format!("rate control {other}")),
+    };
+    let held_by_ours = settings.flags & RGFX_VIDEO_ENCODE_HARD_LIMIT != 0
+        && mode != VA_RC_CQP
+        && listed & VA_RC_CQP != 0;
+    if listed & mode == 0 && !held_by_ours {
+        return Err(format!(
+            "rate control {} of {profile:?}, which its config does not list ({listed:#x})",
+            settings.rate_control
+        ));
+    }
+    Ok(())
 }
 
 /// A rate in bits a second as the VA crate's settings take it: a u32's largest past one, and at
@@ -323,22 +371,46 @@ struct State {
     ranges: Vec<(u32, Option<u32>)>,
     encoder: Option<VideoEncoder>,
     settings: Option<RgfxVideoEncodeSettings>,
+    /// Settings a frame carried whose encoder was not made: each later frame that carries none
+    /// makes it again, until one is made (module doc). Set only while `encoder` is `None`.
+    unmade: Option<RgfxVideoEncodeSettings>,
     /// Whether the next frame is made a keyframe: the last one did not fit.
     key_next: bool,
+    /// Whether the session said the driver took another quality level ([`said_quality`]).
+    quality_said: bool,
+    /// The makes the test fails before they reach the driver.
+    #[cfg(test)]
+    fail_makes: usize,
 }
 
 impl State {
+    /// Takes the settings a frame carries, `settings`, from it on; where it carries none and the
+    /// encoder of the last settings was not made, makes it again (module doc).
+    fn take(&mut self, settings: Option<&RgfxVideoEncodeSettings>) -> Result<(), BackendError> {
+        match settings.copied().or(self.unmade) {
+            Some(settings) => self.apply(&settings),
+            None => Ok(()),
+        }
+    }
+
     /// Takes `settings` from the next frame on (module doc).
     fn apply(&mut self, settings: &RgfxVideoEncodeSettings) -> Result<(), BackendError> {
         let encoder = match (self.encoder.as_mut(), self.settings.as_ref()) {
             (Some(encoder), Some(old)) if !new_sequence(old, settings) => encoder,
             _ => {
+                self.encoder = None;
+                self.unmade = Some(*settings);
                 let range = (self.ranges.iter())
                     .find(|(bit, _)| *bit == settings.profile)
                     .and_then(|(_, range)| *range);
                 let made = settings_of(self.codec, settings, range)?;
-                self.encoder = None;
+                #[cfg(test)]
+                if self.fail_makes > 0 {
+                    self.fail_makes -= 1;
+                    return Err("a make the test fails".into());
+                }
                 self.encoder = Some(VideoEncoder::new(&self.display, made)?);
+                self.unmade = None;
                 self.settings = Some(*settings);
                 return Ok(());
             }
@@ -361,9 +433,10 @@ impl State {
 struct Fills<P: Platform> {
     filler: Result<Box<dyn GpuFiller<P>>, String>,
     said: Vec<String>,
-    /// Fillers whose write failed on the GPU, which may write their inputs still: kept, and their
-    /// inputs with them, while the session lives.
-    failed: Vec<Box<dyn GpuFiller<P>>>,
+    /// The filler whose write failed on the GPU, which may write its input still: kept, and its
+    /// input with it, while the session lives. The session's frames are uploaded from then on, so
+    /// it is the one filler a session keeps so.
+    _failed: Option<Box<dyn GpuFiller<P>>>,
     filled: u64,
     uploaded: u64,
 }
@@ -374,7 +447,7 @@ impl<P: Platform> Fills<P> {
         Self {
             filler,
             said: Vec::new(),
-            failed: Vec::new(),
+            _failed: None,
             filled: 0,
             uploaded: 0,
         }
@@ -419,7 +492,7 @@ impl<P: Platform> Fills<P> {
             Err(error) => {
                 let why = format!("the GPU's copy failed: {error}");
                 if let Ok(filler) = std::mem::replace(&mut self.filler, Err(why)) {
-                    self.failed.push(filler);
+                    self._failed = Some(filler);
                 }
                 Err(error)
             }
@@ -467,7 +540,7 @@ impl<P: Platform> VaEncoder<P> {
         filler: Result<Box<dyn GpuFiller<P>>, String>,
     ) -> Self {
         let ranges = (supports.iter())
-            .map(|s| (wire_profile(s.profile), s.capabilities.quality_range))
+            .filter_map(|s| Some((wire_profile(s.profile)?, s.capabilities.quality_range)))
             .filter(|((c, _), _)| *c == codec)
             .map(|((_, bit), range)| (bit, range))
             .collect();
@@ -478,7 +551,11 @@ impl<P: Platform> VaEncoder<P> {
                 ranges,
                 encoder: None,
                 settings: None,
+                unmade: None,
                 key_next: false,
+                quality_said: false,
+                #[cfg(test)]
+                fail_makes: 0,
             })),
             fills: Arc::new(Mutex::new(Fills::new(filler))),
             supports,
@@ -520,6 +597,7 @@ impl<P: Platform> HostEncoder<P> for VaEncoder<P> {
             )
             .into());
         }
+        profile_takes_rate(&self.supports, profile, settings)?;
         Ok(())
     }
 
@@ -567,9 +645,7 @@ impl<P: Platform> VaFrame<P> {
         source: &mut FrameSource<'_, P>,
         out: &mut [u8],
     ) -> Result<Encoded, BackendError> {
-        if let Some(settings) = &self.frame.settings {
-            state.apply(settings)?;
-        }
+        state.take(self.frame.settings.as_ref())?;
         let input = self.times(state)?;
         if let Some(encoded) = self.filled(state, &input, source, out)? {
             return Ok(encoded);
@@ -624,9 +700,7 @@ impl<P: Platform> VaFrame<P> {
     ) -> Result<Encoded, BackendError> {
         let mut state = self.state.lock();
         let encoded = (|| {
-            if let Some(settings) = &self.frame.settings {
-                state.apply(settings)?;
-            }
+            state.take(self.frame.settings.as_ref())?;
             let input = self.times(&state)?;
             encode_host(&mut state, &input, source, out, self.frame.in_place)
         })();
@@ -683,6 +757,9 @@ fn finish_coded(
     mut coded: Vec<Coded<reims_vgpu_video::vaapi::Error>>,
     out: &mut [u8],
 ) -> Result<Encoded, BackendError> {
+    if let Some(encoder) = &state.encoder {
+        said_quality(encoder, &mut state.quality_said);
+    }
     let codec = state.codec;
     let encoder = state.encoder.as_mut().ok_or("an encode with no settings")?;
     let sample = match (coded.pop(), coded.len()) {
@@ -802,6 +879,8 @@ pub(super) struct VaGuestEncoder<P: Platform> {
     encoded: bool,
     /// What writes its source frames into the encoder's inputs on the GPU (module doc).
     fills: Fills<P>,
+    /// Whether the session said the driver took another quality level ([`said_quality`]).
+    quality_said: bool,
 }
 
 impl<P: Platform> VaGuestEncoder<P> {
@@ -829,6 +908,7 @@ impl<P: Platform> VaGuestEncoder<P> {
             settings,
             encoded: false,
             fills: Fills::new(filler),
+            quality_said: false,
         })
     }
 
@@ -843,16 +923,40 @@ impl<P: Platform> VaGuestEncoder<P> {
         times: &InputFrame<'_>,
     ) -> Result<Option<Vec<Coded<reims_vgpu_video::vaapi::Error>>>, VideoError> {
         let (width, height) = (self.settings.width, self.settings.height);
-        let sample = self.settings.input_format().bytes_per_sample();
-        let sample = u32::try_from(sample).unwrap_or(0);
-        let [luma, chroma] = buffer_planes(buffer, planes, (width, height), sample);
+        let format = self.settings.input_format();
+        let [luma, chroma] = buffer_planes(buffer, planes, (width, height), format);
         let filled = self.fills.fill(&self.encoder, &luma, &chroma);
         let Some(target) = filled.map_err(|error| VideoError::Malfunction(error.to_string()))?
         else {
             return Ok(None);
         };
         let coded = (self.encoder.encode_target(&target, times)).map_err(super::video_error)?;
+        said_quality(&self.encoder, &mut self.quality_said);
         Ok(Some(coded))
+    }
+}
+
+/// Says once a session, where `said` is false, that `encoder`'s driver refused the quality level
+/// its settings ask for and took another or none (the VA crate's encoder docs, "The quality
+/// level"), and counts the session ([`QUALITY_ADJUSTED_CODE`]).
+fn said_quality(encoder: &VideoEncoder, said: &mut bool) {
+    let Some(QualityLevel { asked, taken }) = encoder.quality_level() else {
+        return;
+    };
+    if *said || taken == Some(asked) {
+        return;
+    }
+    *said = true;
+    reims_vgpu_vulkan::answer::count_kind(QUALITY_ADJUSTED_CODE);
+    match taken {
+        Some(taken) => log::info!(
+            "hardware video: VA-API: an encode session's driver refused quality level {asked}; \
+             the session codes at {taken}, the nearest level it takes"
+        ),
+        None => log::info!(
+            "hardware video: VA-API: an encode session's driver refused quality level {asked} and \
+             every other level of its range; the session codes at the driver's own"
+        ),
     }
 }
 
@@ -938,6 +1042,7 @@ impl<P: Platform> GuestEncoder<P> for VaGuestEncoder<P> {
             ..times
         };
         let coded = self.encoder.encode(&input).map_err(super::video_error)?;
+        said_quality(&self.encoder, &mut self.quality_said);
         drop(view);
         self.encoded = true;
         Ok(guest_coded(coded))

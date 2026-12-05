@@ -84,6 +84,8 @@
 
 mod addresses;
 mod host_blocks;
+#[cfg(target_os = "linux")]
+mod host_memory_blocks;
 mod private_blocks;
 pub(crate) use private_blocks::{PrivateBlockSnapshot, PrivateBlocksSnapshot};
 mod rt_blocks;
@@ -110,6 +112,8 @@ pub(crate) use addresses::{
     HOST_BASE, HOST_END, IMPORT_BASE, IMPORT_END, PRIVATE_BASE, PRIVATE_END,
 };
 pub(crate) use host_blocks::HostBlocks;
+#[cfg(target_os = "linux")]
+pub(crate) use host_memory_blocks::HostMemoryBlocks;
 pub(crate) use private_blocks::{
     PrivateBlocks, PrivateGive, TakeAnswer as PrivateTakeAnswer, TakeError as PrivateTakeError,
 };
@@ -463,8 +467,8 @@ enum Mapped {
     /// In the guest's address space.
     Live,
     /// Being unmapped before its block goes back, out of the lookups; `asked` once the host was
-    /// asked to remove it.
-    Removing { asked: bool },
+    /// asked to remove it, `added` once the host said it added it.
+    Removing { asked: bool, added: bool },
     /// Out of the guest's address space, and no thread of the host's touches it.
     Removed,
 }
@@ -757,7 +761,15 @@ impl State {
     /// once the host removed it ([`Self::next_back`]).
     fn send_back(&mut self, at: u64, now: MonoTime) {
         if let Some(p) = self.pieces.get_mut(&at) {
-            p.mapped = Mapped::Removing { asked: false };
+            let added = match p.mapped {
+                Mapped::Live => true,
+                Mapped::Removing { added, .. } => added,
+                Mapped::Adding | Mapped::Removed => false,
+            };
+            p.mapped = Mapped::Removing {
+                asked: false,
+                added,
+            };
             p.going = Some(Going {
                 since: now,
                 warned: false,
@@ -769,9 +781,13 @@ impl State {
     /// marked asked: its address and length.
     fn next_remove(&mut self) -> Option<(u64, u64)> {
         let (&at, p) = (self.pieces.iter_mut()).find(|(_, p)| {
-            p.going.is_some() && p.holds == 0 && p.mapped == Mapped::Removing { asked: false }
+            p.going.is_some()
+                && p.holds == 0
+                && matches!(p.mapped, Mapped::Removing { asked: false, .. })
         })?;
-        p.mapped = Mapped::Removing { asked: true };
+        if let Mapped::Removing { asked, .. } = &mut p.mapped {
+            *asked = true;
+        }
         Some((at, p.block.len))
     }
 
@@ -1000,7 +1016,10 @@ impl Pool {
             let shared = Arc::clone(&shared);
             let source = Arc::clone(&source);
             (std::thread::Builder::new().name(name.into()))
-                .spawn(move || f(&shared, source.as_ref()))
+                .spawn(move || {
+                    reims_vgpu_vulkan::pacing::name_this_thread();
+                    f(&shared, source.as_ref())
+                })
                 .ok()
         };
         let thread = spawn("reims-vgpu.graphics-pool", Shared::serve);
@@ -1048,8 +1067,13 @@ impl Pool {
         match p.mapped {
             Mapped::Adding => p.mapped = Mapped::Live,
             // Its give-back came first: the host's remove follows its add.
-            Mapped::Removing { .. } => {}
-            Mapped::Live | Mapped::Removed => return Err(Error::InvalidArgument),
+            Mapped::Removing {
+                asked,
+                added: false,
+            } => p.mapped = Mapped::Removing { asked, added: true },
+            Mapped::Live | Mapped::Removing { added: true, .. } | Mapped::Removed => {
+                return Err(Error::InvalidArgument);
+            }
         }
         log::info!(
             "pool: {} MiB at {physical_address:#x} mapped into the guest",
@@ -1146,19 +1170,25 @@ impl Pool {
 
     /// The pieces the guest may use and the host mapped, by address: `(physical_address,
     /// length)`.
-    #[allow(
-        dead_code,
-        reason = "the guest's side of the pool (its ring messages) calls it once it lands"
-    )]
+    #[cfg(test)]
+    pub fn live(&self) -> Vec<(u64, u64)> {
+        let st = self.shared.state.lock();
+        st.pieces
+            .iter()
+            .filter(|(_, p)| p.mapped == Mapped::Live)
+            .map(|(&a, p)| (a, p.block.len))
+            .collect()
+    }
+
     /// Waits until in-flight pool take workers and zeroer are idle.
     pub(crate) fn quiesce(&self) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = (self.shared.now)().saturating_add(Duration::from_secs(5));
         loop {
             let busy = {
                 let st = self.shared.state.lock();
                 st.workers > 0 || st.zeroer || st.serving > 0 || !st.asks.is_empty()
             };
-            if !busy || std::time::Instant::now() >= deadline {
+            if !busy || (self.shared.now)() >= deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -1177,9 +1207,8 @@ impl Pool {
             }
             let cap = source.as_ref().and_then(|s| s.capture_block(p.block.id));
             let ptr = p.block.contents.ok_or(Error::HostResources)?;
-            let bytes = unsafe {
-                std::slice::from_raw_parts(ptr.as_ptr(), p.block.len as usize).to_vec()
-            };
+            let bytes =
+                unsafe { std::slice::from_raw_parts(ptr.as_ptr(), p.block.len as usize).to_vec() };
             pieces.push(PoolPieceSnapshot {
                 gpa,
                 len: p.block.len,
@@ -1238,7 +1267,11 @@ impl Pool {
                 let piece_carves = snap
                     .carves
                     .iter()
-                    .filter(|c| c.gpa >= *gpa && c.gpa < *gpa + blk.len)
+                    .filter(|c| {
+                        c.gpa
+                            .checked_sub(*gpa)
+                            .is_some_and(|offset| offset < blk.len)
+                    })
                     .count() as u64;
                 st.by_block.insert(blk.id, *gpa);
                 st.pieces.insert(
@@ -1287,15 +1320,6 @@ impl Pool {
             }
         }
         Ok(())
-    }
-
-    #[cfg(any(test, feature = "testkit"))]
-    pub fn live(&self) -> Vec<(u64, u64)> {
-        let st = self.shared.state.lock();
-        (st.pieces.iter())
-            .filter(|(_, p)| p.mapped == Mapped::Live)
-            .map(|(&a, p)| (a, p.block.len))
-            .collect()
     }
 
     /// The device's release: the host removed every piece it added. Ends the pool's thread (which

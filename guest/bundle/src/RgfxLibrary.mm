@@ -391,8 +391,8 @@ std::shared_ptr<const FunctionTable> functionTableOf(const uint8_t *bytes, size_
 	if (key == nullptr)
 		return read();
 	typedef std::array<uint8_t, 32> Key;
-	static std::mutex lock;
 	// Never destroyed: a library may be made or freed on any thread while the process exits.
+	static std::mutex &lock = *new std::mutex();
 	static auto *kept = new std::map<Key, std::shared_ptr<const FunctionTable>>();
 	Key k;
 	std::memcpy(k.data(), key, k.size());
@@ -670,8 +670,9 @@ static bool rgfxMetallibIsDynamic(const uint8_t *bytes, size_t length)
 
 bool rgfxAirUnreadFirstLog(const std::string &name)
 {
-	static std::mutex lock;
-	static std::set<std::string> logged;
+	// Never destroyed: a library may be read on any thread while the process exits.
+	static std::mutex &lock = *new std::mutex();
+	static std::set<std::string> &logged = *new std::set<std::string>();
 	std::lock_guard<std::mutex> hold(lock);
 	return logged.insert(name).second;
 }
@@ -959,6 +960,7 @@ rgfxDeclaredConstants(const std::vector<RgfxConstantDecl> &decls)
 	std::map<std::string, RgfxConstantValue> byName;
 	readConstantValues(constantValues, byIndex, byName);
 	std::vector<RgfxFunctionConstant> constants;
+	std::vector<uint32_t> unvalued; // required constants given no value
 	// The function's constants: its table entry's; where its entry names none, those its module
 	// declares (rgfxAirConstantsOf:into:, none where it declares none), and unknown where they did
 	// not read; where the table did not read, those its shadow's function declares (Metal's own
@@ -993,7 +995,7 @@ rgfxDeclaredConstants(const std::vector<RgfxConstantDecl> &decls)
 	if (decls != nullptr) {
 		// The values resolved against the function's own constants, as Metal resolves them.
 		RgfxConstantMismatch mismatch;
-		if (!rgfxResolveConstants(*decls, byIndex, byName, constants, &mismatch)) {
+		if (!rgfxResolveConstants(*decls, byIndex, byName, constants, &mismatch, &unvalued)) {
 			const RgfxConstantDecl &d = (*decls)[mismatch.decl];
 			NSString *what = [NSString
 			    stringWithFormat:@"Function %@: constant %s (%u) is of type %s but value found has type %s",
@@ -1037,20 +1039,40 @@ rgfxDeclaredConstants(const std::vector<RgfxConstantDecl> &decls)
 			constants.push_back(k);
 		}
 	}
-	// Values that put two of its present arguments at overlapping locations of one argument table:
-	// Metal refuses the function here (RgfxOverlappingArgumentError), and so does the bundle, where
-	// its module's nodes and code tell; where they do not, the host's compile refuses its pipeline.
-	// Looked at only where its arguments may overlap at all (RgfxAirFunction's
-	// locationsMayOverlap, or arguments that did not read).
-	if (entry != nullptr && !constants.empty() &&
+	// Values that put two of its present arguments at overlapping locations of one argument table,
+	// or leave a present argument's location undecided: Metal refuses the function here
+	// (RgfxInvalidLocationError), and so does the bundle, where its module's nodes and code tell;
+	// where they do not, the host's compile refuses its pipeline. Looked at only where its
+	// arguments may overlap at all (RgfxAirFunction's locationsMayOverlap, which an index or count
+	// constants compute makes true, or arguments that did not read), under the values given: a
+	// required constant given none is no 0 here, though the host's compile takes its record's 0.
+	std::vector<RgfxFunctionConstant> valued, lacking;
+	for (const RgfxFunctionConstant &k : constants)
+		if (std::find(unvalued.begin(), unvalued.end(), k.index) == unvalued.end())
+			valued.push_back(k);
+	if (decls != nullptr) {
+		for (const RgfxConstantDecl &d : *decls) {
+			bool given = false;
+			for (const RgfxFunctionConstant &k : valued)
+				given = given || k.index == d.index;
+			if (!given) {
+				RgfxFunctionConstant k = {};
+				k.index = d.index;
+				k.data_type = d.type;
+				lacking.push_back(k);
+			}
+		}
+	}
+	if (entry != nullptr && (!valued.empty() || !lacking.empty()) &&
 	    (entry->type == MTLFunctionTypeKernel || entry->type == MTLFunctionTypeVertex ||
 	     entry->type == MTLFunctionTypeFragment)) {
 		std::shared_ptr<const RgfxAirFunction> air = [self rgfxAirFunctionNamed:entry->name];
 		std::shared_ptr<const RgfxAirEntries> module =
 		    air == nullptr || air->locationsMayOverlap ? [self rgfxAirEntryNamed:entry->name] : nullptr;
 		NSError *overlap = module != nullptr && !module->entries.empty()
-		                       ? RgfxOverlappingArgumentError(*module, module->entries.front(), constants.data(),
-		                                                      static_cast<uint32_t>(constants.size()))
+		                       ? RgfxInvalidLocationError(*module, module->entries.front(), valued.data(),
+		                                                  static_cast<uint32_t>(valued.size()), lacking.data(),
+		                                                  static_cast<uint32_t>(lacking.size()))
 		                       : nil;
 		if (overlap != nil) {
 			static char site;
@@ -1064,8 +1086,10 @@ rgfxDeclaredConstants(const std::vector<RgfxConstantDecl> &decls)
 	}
 	id<MTLFunction> fn = [self rgfxFunctionNamed:name constants:constants];
 	// Its shadow is made with the same values, should a stitch or a link need it.
-	if ([(id)fn isKindOfClass:[RgfxFunction class]])
+	if ([(id)fn isKindOfClass:[RgfxFunction class]]) {
 		[(RgfxFunction *)fn rgfxSetShadowConstantValues:constantValues];
+		[(RgfxFunction *)fn rgfxSetUnvaluedConstants:unvalued];
+	}
 	return fn;
 }
 

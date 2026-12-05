@@ -457,7 +457,7 @@ impl PrivateBlocks {
     /// at once, its objects already dropped.
     /// Waits until in-flight private take workers are idle, then exports all held Private blocks + VRAM.
     pub(crate) fn export_snapshot(&self) -> Result<PrivateBlocksSnapshot, super::Error> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = (self.inner.now)().saturating_add(Duration::from_secs(5));
         loop {
             let busy = {
                 let st = self.inner.state.lock();
@@ -466,7 +466,7 @@ impl PrivateBlocks {
             if !busy {
                 break;
             }
-            if std::time::Instant::now() >= deadline {
+            if (self.inner.now)() >= deadline {
                 return Err(super::Error::HostResources);
             }
             std::thread::sleep(Duration::from_millis(2));

@@ -21,8 +21,9 @@ namespace {
 // Logs `why` for a pipeline of `what`, once per reason.
 void logOnce(NSString *what, NSString *why)
 {
-	static std::mutex lock;
-	static std::set<std::string> said;
+	// Never destroyed: a pipeline may be made on any thread while the process exits.
+	static std::mutex &lock = *new std::mutex();
+	static std::set<std::string> &said = *new std::set<std::string>();
 	std::lock_guard<std::mutex> hold(lock);
 	if (said.insert(why.UTF8String).second)
 		rgfxLogLine(@"RGFX: %@: no reflection (%@); answered nil", what, why);
@@ -106,8 +107,9 @@ bool RgfxStageReflectionOf(id<MTLFunction> function, NSString *prefix, const std
 	}
 	std::shared_ptr<const RgfxClBindings> cl = openCLMode ? [f rgfxClBindings] : nullptr;
 	const RgfxAirEntry entry = cl != nullptr ? clModeEntry(module->entries[0], *cl) : module->entries[0];
-	if (!RgfxStageReflectionOfEntry(*module, entry, [f rgfxConstants], [f rgfxConstantCount], prefix, buffers, out,
-	                                why, rgfxAppleGPU(f.device)))
+	const std::vector<RgfxFunctionConstant> values = [f rgfxValuedConstants];
+	if (!RgfxStageReflectionOfEntry(*module, entry, values.data(), static_cast<uint32_t>(values.size()), prefix,
+	                                buffers, out, why, rgfxAppleGPU(f.device), [f rgfxUnspecialised]))
 		return false;
 	out.pluginReturnData = RgfxGLPluginReturnData(function);
 	return true;
@@ -225,11 +227,12 @@ NSArray *RgfxStageAttributesOf(id<MTLFunction> function)
 		    [library isKindOfClass:[RgfxLibrary class]]
 		        ? [(RgfxLibrary *)library rgfxAirEntryNamed:[f rgfxEntryPointUTF8]]
 		        : nullptr;
+		const std::vector<RgfxFunctionConstant> values = [f rgfxValuedConstants];
 		if (module == nullptr || module->entries.size() != 1)
 			why = @"its function's AIR was not read";
 		else
-			RgfxSpecialiseStageAttributes(*module, module->entries[0], [f rgfxConstants], [f rgfxConstantCount],
-			                              attributes, &why);
+			RgfxSpecialiseStageAttributes(*module, module->entries[0], values.data(),
+			                              static_cast<uint32_t>(values.size()), attributes, &why);
 	}
 	NSArray *list = why == nil ? RgfxStageAttributesMake(attributes, vertex, &why) : nil;
 	if (list == nil)

@@ -1,15 +1,17 @@
 //! A graphics device's window, as the device's last reference ends it ([`WindowLink`]), its
-//! pointer as it tells the guest which display it is over ([`tell_pointer`]), its captured
+//! pointer as it moves the guest's tablet ([`tell_tablet`]) and tells the guest which display it
+//! is over ([`tell_pointer`]), its captured
 //! pointer as it goes past the image's edge onto the guest's other displays ([`Desktop`]), and as
 //! it drives the guest's own mouse while the guest hides its cursor ([`give_motion`]).
 
 use std::sync::{Arc, OnceLock, Weak};
 
-use reims_vgpu_graphics::PointerLink;
 use reims_vgpu_graphics::wire::{
     RGFX_POINTER_BUTTON_EXTRA, RGFX_POINTER_BUTTON_LEFT, RGFX_POINTER_BUTTON_MIDDLE,
     RGFX_POINTER_BUTTON_RIGHT, RGFX_POINTER_BUTTON_SIDE,
 };
+use reims_vgpu_graphics::{PointerLink, Spot};
+use reims_vgpu_vulkan::core::sync::Mutex;
 use reims_vgpu_window::{
     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, Landed, PointerBeyond,
     PointerMotion, Window, WindowConfig,
@@ -25,6 +27,30 @@ const _: () = assert!(
         && BUTTON_SIDE == RGFX_POINTER_BUTTON_SIDE
         && BUTTON_EXTRA == RGFX_POINTER_BUTTON_EXTRA
 );
+
+/// Has display `display`'s window, `config`'s, tell the device each time its pointer moves the
+/// guest's tablet ([`PointerLink::tablet_moved`]), on a device of any number of displays, once the
+/// device is made (`link`): a guest that reports where its hidden cursor goes is asked where it
+/// went while it hides it, and only a hide whose hidden cursor follows the tablet counts as a
+/// game's (docs/graphics-kext/design.md, "The hidden cursor's place"). Given before
+/// [`tell_pointer`], so an event that one holds back from the tablet tells nothing. A window with
+/// no pointer callback moves no tablet.
+pub(crate) fn tell_tablet(
+    config: &mut WindowConfig,
+    display: u32,
+    link: &Arc<OnceLock<PointerLink>>,
+) {
+    let Some(pointer) = config.callbacks.pointer.take() else {
+        return;
+    };
+    let link = Arc::clone(link);
+    config.callbacks.pointer = Some(Arc::new(move |x, y, width, height, buttons| {
+        if let Some(link) = link.get() {
+            link.tablet_moved(display);
+        }
+        pointer(x, y, width, height, buttons);
+    }));
+}
 
 /// Has the pointer of display `display`'s window, `config`'s, tell the guest which display it is
 /// over: each of its events tells the device, through `link` once the device is made, that the
@@ -55,7 +81,7 @@ pub(crate) fn tell_pointer(
     }));
 }
 
-/// Has a window, `config`'s, drive the guest's own mouse with its captured pointer while the guest
+/// Has a window, `config`'s, drive the guest's own mouse with its pointer while the guest
 /// hides its cursor (docs/graphics-kext/design.md, "A pointer for games"), and scroll the guest's
 /// devices that scroll ("Scrolling"): through `link`, once the device is made, the device's
 /// `POINTER_MOTION` and `SCROLL`, which a guest that took them hands its devices.
@@ -95,7 +121,7 @@ impl PointerMotion for GuestMouse {
     }
 }
 
-/// The guest's desktop, as a device of several displays' windows carry a captured pointer across
+/// The guest's desktop, as a device of several displays' windows carry a drag's pointer across
 /// it (docs/graphics-kext/design.md, "Multiple displays", "A drag across displays"): the device,
 /// which knows where the guest placed each display (`DISPLAY_BOUNDS`) and where the pointer is on
 /// it ([`PointerLink::leave`]), and each display's window, through whose pointer (and so through
@@ -105,6 +131,13 @@ pub(crate) struct Desktop {
     link: Arc<OnceLock<PointerLink>>,
     /// Each display's window, by its id, once they are made: `None` for a display without one.
     windows: OnceLock<Vec<Option<Weak<Window>>>>,
+    /// Where the drag's pointer last landed while away, until it comes back or drops: the
+    /// display whose window puts the host's pointer over it at the drag's end
+    /// ([`PointerBeyond::dropped`]).
+    landed: Mutex<Option<Spot>>,
+    /// The drops handed to a display's window, for the tests' look at them.
+    #[cfg(test)]
+    pub(crate) handed: Mutex<Vec<Spot>>,
 }
 
 impl Desktop {
@@ -113,6 +146,9 @@ impl Desktop {
         Arc::new(Desktop {
             link,
             windows: OnceLock::new(),
+            landed: Mutex::new(None),
+            #[cfg(test)]
+            handed: Mutex::new(Vec::new()),
         })
     }
 
@@ -170,8 +206,10 @@ impl PointerBeyond for DisplayBeyond {
             .get()
             .and_then(|link| link.away_moved(by.0, by.1))
         else {
+            *self.desktop.landed.lock() = None;
             return Landed::Lost;
         };
+        *self.desktop.landed.lock() = Some(spot);
         if let Some(window) = self.desktop.window(spot.display) {
             window.pointer_from_beyond(spot.x, spot.y, spot.width, spot.height, buttons);
         }
@@ -186,8 +224,26 @@ impl PointerBeyond for DisplayBeyond {
     }
 
     fn come_back(&self) {
+        *self.desktop.landed.lock() = None;
         if let Some(link) = self.desktop.link.get() {
             link.come_back();
+        }
+    }
+
+    /// As [`Self::come_back`], and the window of the display where the drag last landed puts the
+    /// host's pointer over the guest's cursor there.
+    fn dropped(&self) {
+        let landed = self.desktop.landed.lock().take();
+        if let Some(link) = self.desktop.link.get() {
+            link.come_back();
+        }
+        let Some(spot) = landed else {
+            return;
+        };
+        #[cfg(test)]
+        self.desktop.handed.lock().push(spot);
+        if let Some(window) = self.desktop.window(spot.display) {
+            window.pointer_dropped_from_beyond(spot.x, spot.y, spot.width, spot.height);
         }
     }
 }

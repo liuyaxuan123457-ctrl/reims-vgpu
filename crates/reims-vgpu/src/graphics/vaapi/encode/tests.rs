@@ -322,10 +322,27 @@ fn an_encode_entry_lists_its_configs_rate_controls() {
     assert_eq!(encode_caps(&decode, &[]), RgfxVideoEncodeCaps::default());
 }
 
-/// The VA display `RVG_VAAPI_NODE` names (`/dev/dri/renderD128` where it is unset).
+/// The render node `RVG_VAAPI_NODE` names (`/dev/dri/renderD128` where it is unset).
+fn node() -> String {
+    std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into())
+}
+
+/// The VA display on [`node`].
 fn display() -> Display {
-    let node = std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
-    Display::open(&node, Arc::new(StdRuntime)).expect("a VA display")
+    Display::open(node(), Arc::new(StdRuntime)).expect("a VA display")
+}
+
+/// The encoders the driver of `display`, on `node`, lists (`encoder_support`, from
+/// `vaQueryConfigEntrypoints`), or `None` where it lists no encode entrypoint for H.264 or HEVC,
+/// said on stderr: a test of the driver's encoders passes with that note there, as on a driver
+/// that only decodes.
+fn listed_encoders(display: &Display, node: &str) -> Option<Arc<[EncoderSupport]>> {
+    let supports = encoder_support(display);
+    if supports.is_empty() {
+        eprintln!("{node}: not run: the driver lists no encode entrypoint for H.264 or HEVC");
+        return None;
+    }
+    Some(supports.into())
 }
 
 /// Frame `index` of a moving 4:2:0 picture of `settings`' size and format, its luma and chroma
@@ -388,11 +405,14 @@ fn nal_types(codec: u32, au: &[u8]) -> Vec<u8> {
 /// P pictures with none; an access unit past a capacity of 16 bytes is not written, and the
 /// next one is a keyframe again; and the driver's own decoder decodes every access unit, each
 /// to a picture of the size encoded.
+/// Passes with a note where the driver lists no encoder (`listed_encoders`).
 #[test]
 #[ignore = "needs a VA-API GPU: run on the VA-API host"]
 fn each_profile_encodes_on_the_driver_and_decodes_back() {
     let display = display();
-    let supports: Arc<[EncoderSupport]> = encoder_support(&display).into();
+    let Some(supports) = listed_encoders(&display, &node()) else {
+        return;
+    };
     let caps = display.capabilities().unwrap();
     let entries = encode_caps_of(&supports, &caps);
     assert!(
@@ -577,11 +597,14 @@ fn encode_frames(
 /// type; the last try of each frame makes the stream, which the driver's own decoder decodes
 /// whole, every frame of it. A frame coded in place with none held is refused, and the frame
 /// after it is a keyframe.
+/// Passes with a note where the driver lists no encoder (`listed_encoders`).
 #[test]
 #[ignore = "needs a VA-API GPU: run on the VA-API host"]
 fn frames_coded_in_place_decode_back_in_their_places() {
     let display = display();
-    let supports: Arc<[EncoderSupport]> = encoder_support(&display).into();
+    let Some(supports) = listed_encoders(&display, &node()) else {
+        return;
+    };
     let caps = display.capabilities().unwrap();
     let entries = encode_caps_of(&supports, &caps);
     assert!(
@@ -686,6 +709,7 @@ fn frames_coded_in_place_decode_back_in_their_places() {
 /// samples, 768 or 1024 for 16-bit) from byte 32. Two encoders of the same settings code the
 /// frames, one from the host bytes, one from the filled inputs; every access unit of the second
 /// is the first's.
+/// Passes with a note where the driver lists no encoder (`listed_encoders`).
 #[test]
 #[ignore = "needs a VA-API GPU: run on the VA-API host"]
 fn a_frame_filled_by_the_gpu_encodes_as_the_uploaded_frame_byte_for_byte() {
@@ -702,15 +726,18 @@ fn a_frame_filled_by_the_gpu_encodes_as_the_uploaded_frame_byte_for_byte() {
     let platform = crate::rt_test_end::platform();
     crate::entry::run(|_| {
         let device = platform.system_default_device().expect("an rt device");
-        crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::VaApi);
         let gpu = device.host_gpu();
         let node = reims_vgpu_vulkan::host_gpus::render_node_at(gpu.render, gpu.pci);
+        let node = node.expect("a render node");
         let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
-        let display = Display::open(node.expect("a render node"), Arc::clone(&runtime))
-            .expect("a VA display on the device's GPU");
+        let display =
+            Display::open(&node, Arc::clone(&runtime)).expect("a VA display on the device's GPU");
+        let Some(supports) = listed_encoders(&display, &node.display().to_string()) else {
+            return;
+        };
+        crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::VaApi);
         let copies = fill::DeviceFills::<RtPlatform>::new(&device, &runtime);
         let mut filler = copies.filler().expect("a filler");
-        let supports: Arc<[EncoderSupport]> = encoder_support(&display).into();
         let entries = encode_caps_of(&supports, &display.capabilities().unwrap());
         assert!(
             !entries.is_empty(),
@@ -799,6 +826,7 @@ fn a_frame_filled_by_the_gpu_encodes_as_the_uploaded_frame_byte_for_byte() {
                             host: Some(at.wrapping_add(offset)),
                             pages: None,
                             cache: None,
+                            image: None,
                             surface: None,
                         };
                         let luma_plane = plane(first, u64::from(height), u64::from(width));
@@ -924,13 +952,17 @@ fn guest_surface(index: usize) -> (SurfaceLayout, HostSurface) {
 /// frames read from a guest surface wider and taller than the 64x48 stream come out as 8
 /// samples, the first a sync sample with the configuration record, and the driver's own decoder
 /// decodes each to a 64x48 picture; a reconfigure of the bitrate is taken after a frame, and one
-/// of the profile (to the last, Main10 where the driver writes it) and one of the colour (to
-/// BT.2020's primaries) are taken and left out, every configuration record the first's.
+/// of the profile (to the last, Main10 or Main 4:2:2 10 where the driver writes them) and one of
+/// the colour (to BT.2020's primaries) are taken and left out, every configuration record the
+/// first's.
+/// Passes with a note where the driver lists no encoder (`listed_encoders`).
 #[test]
 #[ignore = "needs a VA-API GPU: run on the VA-API host"]
 fn a_guest_encoder_encodes_the_frames_of_the_surfaces_it_is_lent() {
     let display = display();
-    let supports: Arc<[EncoderSupport]> = encoder_support(&display).into();
+    let Some(supports) = listed_encoders(&display, &node()) else {
+        return;
+    };
     let encoders = guest_encoders(&supports);
     assert!(
         !encoders.is_empty(),
@@ -1053,6 +1085,7 @@ fn a_guest_encoder_encodes_the_frames_of_the_surfaces_it_is_lent() {
 /// taller than it, written by the GPU (`fill`'s filler) from a buffer of the device's that holds
 /// the surface's bytes, code as the same frames read by the CPU from the surface's host bytes,
 /// sample for sample and byte for byte; and each of the six went by the GPU.
+/// Passes with a note where the driver lists no encoder (`listed_encoders`).
 #[test]
 #[ignore = "needs a VA-API GPU: run on the VA-API host"]
 fn a_guest_encoders_frames_filled_by_the_gpu_code_as_read_by_the_cpu() {
@@ -1065,14 +1098,17 @@ fn a_guest_encoders_frames_filled_by_the_gpu_code_as_read_by_the_cpu() {
     let platform = crate::rt_test_end::platform();
     crate::entry::run(|_| {
         let device = platform.system_default_device().expect("an rt device");
-        crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::VaApi);
         let gpu = device.host_gpu();
         let node = reims_vgpu_vulkan::host_gpus::render_node_at(gpu.render, gpu.pci);
+        let node = node.expect("a render node");
         let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
-        let display = Display::open(node.expect("a render node"), Arc::clone(&runtime))
-            .expect("a VA display on the device's GPU");
+        let display =
+            Display::open(&node, Arc::clone(&runtime)).expect("a VA display on the device's GPU");
+        let Some(supports) = listed_encoders(&display, &node.display().to_string()) else {
+            return;
+        };
+        crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::VaApi);
         let copies = fill::DeviceFills::<RtPlatform>::new(&device, &runtime);
-        let supports: Arc<[EncoderSupport]> = encoder_support(&display).into();
         let encoders = guest_encoders(&supports);
         assert!(
             !encoders.is_empty(),
@@ -1162,6 +1198,325 @@ fn a_guest_encoders_frames_filled_by_the_gpu_code_as_read_by_the_cpu() {
     });
 }
 
+/// A guest encoder's frame whose write by the GPU failed once submitted (here the test's, once
+/// the fill is done: `fill::DeviceFills::filler_failing_at`), which the GPU may write still,
+/// fails; the session keeps its filler, and the input with it, while it lives, and fills no more
+/// frames by it: its later frames are uploaded by the CPU and coded, so a session keeps one
+/// filler so at most. Passes with a note where the driver lists no encoder (`listed_encoders`).
+#[test]
+#[ignore = "needs a VA-API GPU: run on the VA-API host"]
+fn a_frame_whose_fill_fails_fails_and_the_session_uploads_its_later_frames() {
+    use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
+    use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
+    use reims_vgpu_vulkan::core::raise::OnFault;
+
+    use super::super::fill;
+
+    let platform = crate::rt_test_end::platform();
+    crate::entry::run(|_| {
+        let device = platform.system_default_device().expect("an rt device");
+        let gpu = device.host_gpu();
+        let node = reims_vgpu_vulkan::host_gpus::render_node_at(gpu.render, gpu.pci);
+        let node = node.expect("a render node");
+        let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
+        let display =
+            Display::open(&node, Arc::clone(&runtime)).expect("a VA display on the device's GPU");
+        let Some(supports) = listed_encoders(&display, &node.display().to_string()) else {
+            return;
+        };
+        crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::VaApi);
+        let copies = fill::DeviceFills::<RtPlatform>::new(&device, &runtime);
+        let encoders = guest_encoders(&supports);
+        let profile = (encoders.iter())
+            .flat_map(|encoder| encoder.profiles.iter().copied())
+            .find(|profile| profile.bit_depth() == 8)
+            .expect("an 8-bit profile the driver encodes");
+        let mut settings = EncoderSettings::new(profile, 64, 48);
+        settings.timescale = 90_000;
+        settings.rate_control = RateControl::ConstantQp {
+            intra: 26,
+            predicted: 28,
+            bidirectional: 30,
+        };
+        let config = EncoderConfig {
+            settings,
+            quality: Some(0.5),
+        };
+        let mut by_gpu = VaGuestEncoder::<RtPlatform>::new(
+            &display,
+            &supports,
+            &config,
+            Ok(copies.filler_failing_at(1)),
+        )
+        .expect("a guest encoder");
+        for index in 0..4 {
+            let (layout, memory) = guest_surface(index);
+            let length = memory.bytes.len() as u64;
+            let buffer = (device.new_buffer_of_length(OnFault::Return, length, 0))
+                .expect("no raise")
+                .expect("a buffer");
+            // SAFETY: the buffer's `length` host bytes, which no GPU work reaches yet.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    memory.bytes.as_ptr(),
+                    buffer.contents().as_ptr::<u8>(),
+                    memory.bytes.len(),
+                );
+            }
+            let frame = SourceFrame {
+                id: index as u64,
+                pts: index as i64 * 3000,
+                duration: 3000,
+                force_key_frame: false,
+            };
+            let source = GuestSource {
+                layout,
+                memory: &memory,
+                buffer: Some(&buffer),
+            };
+            let encoded = by_gpu.encode(&source, &frame);
+            match index {
+                1 => assert!(
+                    matches!(&encoded, Err(VideoError::Malfunction(why))
+                        if why.contains("a fill the test failed")),
+                    "{profile:?}: frame 1: {encoded:?}"
+                ),
+                _ => assert!(encoded.is_ok(), "{profile:?}: frame {index}: {encoded:?}"),
+            }
+        }
+        by_gpu.flush().expect("the flush");
+        assert_eq!(
+            (by_gpu.fills.filled, by_gpu.fills.uploaded),
+            (1, 2),
+            "{profile:?}: frame 0 by the GPU, frames 2 and 3 by the CPU"
+        );
+        assert!(
+            by_gpu.fills._failed.is_some(),
+            "{profile:?}: the filler kept"
+        );
+        assert!(
+            (by_gpu.fills.filler.as_ref().err())
+                .is_some_and(|why| why.starts_with("the GPU's copy failed")),
+            "{profile:?}: the session fills no more frames by it"
+        );
+    });
+}
+
+/// A 330x202 `x422` surface laid out as CoreVideo lays out a pool's buffer of the size the
+/// paravirtual encoder asks for (rows 704 bytes apart, 64-byte aligned, chroma from the luma
+/// plane's end on a 64-byte line), holding frame `index` of a moving 4:2:2 picture at 10 bits:
+/// luma `luma(index, x, y)`, Cb and Cr `chroma(index, 0 or 1, pair, y)`.
+fn guest_surface_422(index: usize) -> (SurfaceLayout, HostSurface) {
+    let (w, h, pitch) = (330usize, 202usize, 704usize);
+    let chroma_at = pitch * h;
+    let mut bytes = vec![0u8; chroma_at + pitch * h].into_boxed_slice();
+    let mut put = |at: usize, value: u16| {
+        bytes[at..at + 2].copy_from_slice(&(value << 6).to_le_bytes());
+    };
+    for y in 0..h {
+        for x in 0..w {
+            put(y * pitch + 2 * x, luma_422(index, x, y));
+        }
+        for pair in 0..w / 2 {
+            for c in 0..2 {
+                put(
+                    chroma_at + y * pitch + 4 * pair + 2 * c,
+                    chroma_422(index, c, pair, y),
+                );
+            }
+        }
+    }
+    let plane = |offset, width, height| PlaneLayout {
+        offset,
+        bytes_per_row: pitch,
+        width,
+        height,
+    };
+    let layout = SurfaceLayout {
+        pixel_format: reims_vgpu_video::core::fourcc::FourCc::new(*b"x422"),
+        width: w as u32,
+        height: h as u32,
+        planes: vec![
+            plane(0, w as u32, h as u32),
+            plane(chroma_at, w as u32 / 2, h as u32),
+        ],
+        bytes_per_row: 0,
+    };
+    let life = MemoryLife::new();
+    (layout, HostSurface { life, bytes })
+}
+
+/// Frame `index`'s luma sample at (`x`, `y`) in [`guest_surface_422`], 10 bits.
+fn luma_422(index: usize, x: usize, y: usize) -> u16 {
+    ((x * 3 + y * 2 + index * 8) % 800 + 64) as u16
+}
+
+/// Frame `index`'s Cb (`c` 0) or Cr (`c` 1) of the pair `pair` in row `y` in
+/// [`guest_surface_422`], 10 bits.
+fn chroma_422(index: usize, c: usize, pair: usize, y: usize) -> u16 {
+    ((pair * 5 + y + index * 4 + c * 300) % 600 + 200) as u16
+}
+
+/// On the driver of the rt device's GPU, where its guest encoders list HEVC Main 4:2:2 10 (the
+/// Iris Xe's iHD): 6 frames of a 330x202 stream read from `x422` guest surfaces, repacked by the
+/// GPU into the encoder's Y210 input (`fill`'s `videoEncodeFillY210`), each of the six that way
+/// and none uploaded, come out as 6 samples of a Main 4:2:2 10 stream (`hvcC`: profile 4, 4:2:2,
+/// 10 bits), which the driver's own decoder gives back frame for frame within 40 dB of the
+/// source, luma and chroma. Passes with a note where the driver lists no such encoder.
+#[test]
+#[ignore = "needs a VA-API GPU: run on the VA-API host"]
+fn a_guest_422_frame_repacked_by_the_gpu_codes_a_main_422_10_stream_that_decodes_back() {
+    use reims_vgpu_video::vaapi::PlaneRows;
+    use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
+    use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
+    use reims_vgpu_vulkan::core::raise::OnFault;
+
+    use super::super::{GpuCopies as _, fill};
+
+    let platform = crate::rt_test_end::platform();
+    crate::entry::run(|_| {
+        let device = platform.system_default_device().expect("an rt device");
+        let gpu = device.host_gpu();
+        let node = reims_vgpu_vulkan::host_gpus::render_node_at(gpu.render, gpu.pci);
+        let node = node.expect("a render node");
+        let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
+        let display =
+            Display::open(&node, Arc::clone(&runtime)).expect("a VA display on the device's GPU");
+        let Some(supports) = listed_encoders(&display, &node.display().to_string()) else {
+            return;
+        };
+        crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::VaApi);
+        let copies = fill::DeviceFills::<RtPlatform>::new(&device, &runtime);
+        let profile = EncodeProfile::HevcMain42210;
+        let listed = guest_encoders(&supports)
+            .iter()
+            .any(|e| e.profiles.contains(&profile));
+        if !listed {
+            eprintln!("the driver encodes no HEVC Main 4:2:2 10");
+            return;
+        }
+        let (width, height) = (330usize, 202usize);
+        let mut settings = EncoderSettings::new(profile, width as u32, height as u32);
+        settings.timescale = 90_000;
+        settings.rate_control = RateControl::ConstantQp {
+            intra: 18,
+            predicted: 20,
+            bidirectional: 22,
+        };
+        settings.allow_frame_reordering = false;
+        let config = EncoderConfig {
+            settings,
+            quality: Some(0.5),
+        };
+        let mut encoder =
+            VaGuestEncoder::<RtPlatform>::new(&display, &supports, &config, copies.filler())
+                .expect("a guest encoder");
+        let mut coded = Vec::new();
+        for index in 0..6 {
+            let (layout, memory) = guest_surface_422(index);
+            let length = memory.bytes.len() as u64;
+            let buffer = (device.new_buffer_of_length(OnFault::Return, length, 0))
+                .expect("no raise")
+                .expect("a buffer");
+            // SAFETY: the buffer's `length` host bytes, which no GPU work reaches yet.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    memory.bytes.as_ptr(),
+                    buffer.contents().as_ptr::<u8>(),
+                    memory.bytes.len(),
+                );
+            }
+            let frame = SourceFrame {
+                id: index as u64,
+                pts: index as i64 * 3000,
+                duration: 3000,
+                force_key_frame: false,
+            };
+            let source = GuestSource {
+                layout,
+                memory: &memory,
+                buffer: Some(&buffer),
+            };
+            coded.extend(encoder.encode(&source, &frame).expect("the frame taken"));
+        }
+        coded.extend(encoder.flush().expect("the flush"));
+        assert!(
+            encoder.fills.said.is_empty(),
+            "frames not repacked by the GPU: {:?}",
+            encoder.fills.said
+        );
+        assert_eq!((encoder.fills.filled, encoder.fills.uploaded), (6, 0));
+        let samples: Vec<_> = (coded.into_iter()).map(|c| c.expect("a sample")).collect();
+        assert_eq!(samples.len(), 6, "samples");
+        let record = (samples[0].configuration.clone()).expect("the first sample's record");
+        assert_eq!(record[1] & 0x1f, 4, "general_profile_idc");
+        assert_eq!(record[16] & 3, 2, "chromaFormat 4:2:2");
+        assert_eq!((record[17] & 7, record[18] & 7), (2, 2), "10-bit");
+        let mut decoder = HevcDecoder::new(&display, &record[..]).expect("the driver's decoder");
+        // A Main 4:2:2 10 stream is of the range extensions, whose packed pictures this reads back.
+        decoder.lands_range_extensions();
+        let mut frames = Vec::new();
+        for sample in &samples {
+            frames.extend((decoder.decode(&sample.data, sample.id)).expect("a decode"));
+        }
+        frames.extend(decoder.flush().expect("the decode's flush"));
+        assert_eq!(frames.len(), 6, "frames decoded");
+        for (index, frame) in frames.iter().enumerate() {
+            assert!(
+                frame.is_packed() && frame.bit_depth() == 10,
+                "frame {index}: not 4:2:2 10"
+            );
+            let row = width * 2;
+            let (mut y, mut cbcr) = (vec![0u8; row * height], vec![0u8; row * height]);
+            (frame.read_back())
+                .and_then(|read| {
+                    read.copy_packed_into(
+                        PlaneRows {
+                            bytes: &mut y,
+                            bytes_per_row: row,
+                            rows: height,
+                            row_bytes: row,
+                        },
+                        PlaneRows {
+                            bytes: &mut cbcr,
+                            bytes_per_row: row,
+                            rows: height,
+                            row_bytes: row,
+                        },
+                    )
+                })
+                .expect("the frame's read");
+            let word =
+                |plane: &[u8], i: usize| u16::from_le_bytes([plane[2 * i], plane[2 * i + 1]]) >> 6;
+            let psnr = |pairs: Vec<(u16, u16)>| {
+                let n = pairs.len() as f64;
+                let sum: f64 = (pairs.iter())
+                    .map(|&(a, b)| (f64::from(a) - f64::from(b)).powi(2))
+                    .sum();
+                10.0 * (1023f64.powi(2) / (sum / n).max(1e-9)).log10()
+            };
+            let luma_db = psnr(
+                (0..width * height)
+                    .map(|i| (word(&y, i), luma_422(index, i % width, i / width)))
+                    .collect(),
+            );
+            let chroma_db = psnr(
+                (0..width * height)
+                    .map(|i| {
+                        let (x, row_y) = (i % width, i / width);
+                        (word(&cbcr, i), chroma_422(index, x % 2, x / 2, row_y))
+                    })
+                    .collect(),
+            );
+            eprintln!("frame {index}: luma {luma_db:.1} dB, chroma {chroma_db:.1} dB");
+            assert!(
+                luma_db > 40.0 && chroma_db > 40.0,
+                "frame {index}: luma {luma_db} dB, chroma {chroma_db} dB"
+            );
+        }
+    });
+}
+
 /// A driver's answer for `profile` up to `max_width` by `max_height`, with no attribute but its
 /// quality range.
 fn support(profile: EncodeProfile, max_width: u32, max_height: u32) -> EncoderSupport {
@@ -1192,6 +1547,44 @@ fn support(profile: EncodeProfile, max_width: u32, max_height: u32) -> EncoderSu
         max_width,
         max_height,
     }
+}
+
+/// HEVC Main 4:2:2 10 is among the encoders the guest is listed where the driver encodes it and
+/// the runtime device's GPU makes an encode session's filler, which repacks its frames
+/// (`repacked_profiles`), and left out where the device makes none; the driver's other profiles
+/// are listed either way.
+#[test]
+fn hevc_main_422_10_is_listed_where_the_gpu_repacks_its_frames() {
+    use reims_vgpu_vulkan::core::testkit::FakePlatform;
+
+    use super::super::{DisplayAt, GpuCopies, fill, repacked_profiles};
+
+    let platform = FakePlatform::new();
+    let runtime: Arc<dyn reims_vgpu_video::core::runtime::Runtime> = Arc::new(StdRuntime);
+    let fills = fill::DeviceFills::<FakePlatform>::new(&platform.device(), &runtime);
+    assert!(fills.filler().is_ok(), "the device makes a filler");
+    let encoders: Arc<[EncoderSupport]> = vec![
+        support(EncodeProfile::HevcMain, 4096, 4096),
+        support(EncodeProfile::HevcMain42210, 4096, 4096),
+        support(EncodeProfile::HevcMain10, 4096, 4096),
+    ]
+    .into();
+    let at = DisplayAt::Node(std::path::Path::new("/dev/dri/renderD128"));
+    let profiles =
+        |listed: Arc<[EncoderSupport]>| -> Vec<_> { listed.iter().map(|s| s.profile).collect() };
+    let copies: &dyn GpuCopies<FakePlatform> = &fills;
+    assert_eq!(
+        profiles(repacked_profiles(Arc::clone(&encoders), Some(copies), &at)),
+        [
+            EncodeProfile::HevcMain,
+            EncodeProfile::HevcMain42210,
+            EncodeProfile::HevcMain10
+        ]
+    );
+    assert_eq!(
+        profiles(repacked_profiles::<FakePlatform>(encoders, None, &at)),
+        [EncodeProfile::HevcMain, EncodeProfile::HevcMain10]
+    );
 }
 
 /// The guest's encoder list has one encoder for each codec the driver encodes a profile of, with
@@ -1264,4 +1657,135 @@ fn the_guest_encoders_are_the_drivers_codecs() {
         guest_settings(&constant, &no_constant_qp).rate_control,
         EncoderSettings::new(EncodeProfile::H264High, 64, 48).rate_control
     );
+}
+
+/// On the driver, an encoder it does not make fails its frame alone: the next frame, which
+/// carries no settings, as the guest sends them once, makes it again, and it and the frame after
+/// it are encoded, the first a keyframe with its parameter sets. The test fails the session's
+/// first make before it reaches the driver (`State::fail_makes`).
+/// Passes with a note where the driver lists no encoder (`listed_encoders`).
+#[test]
+#[ignore = "needs a VA-API GPU: run on the VA-API host"]
+fn an_encoder_not_made_is_made_again_at_the_next_frame() {
+    let display = display();
+    let Some(supports) = listed_encoders(&display, &node()) else {
+        return;
+    };
+    let caps = display.capabilities().unwrap();
+    let entries = encode_caps_of(&supports, &caps);
+    let entry = entries.first().expect("an encode entry");
+    let bit = (0..32)
+        .map(|b| 1u32 << b)
+        .find(|b| entry.profiles & b != 0)
+        .expect("a profile of the entry");
+    let s = settings(entry.codec, bit);
+    let encoder = VaEncoder::<RtPlatform>::new(
+        &display,
+        entry.codec,
+        Arc::clone(&supports),
+        entry,
+        &encode_caps(entry, &supports),
+        Err("the test copies none by the GPU".to_owned()),
+    );
+    encoder.state.lock().fail_makes = 1;
+    for index in 0..3u64 {
+        let frame = encoder.frame(EncodeFrame {
+            settings: (index == 0).then_some(s),
+            frame_index: index,
+            force_keyframe: false,
+            in_place: false,
+        });
+        let (luma, chroma) = picture(&s, index);
+        let row = luma.len() / s.height as usize;
+        let source = EncodeSource {
+            luma: SourcePlane {
+                at: luma.as_ptr(),
+                bytes_per_row: row,
+                row_bytes: row,
+                rows: s.height as usize,
+            },
+            chroma: SourcePlane {
+                at: chroma.as_ptr(),
+                bytes_per_row: row,
+                row_bytes: row,
+                rows: s.height as usize / 2,
+            },
+            width: s.width,
+            height: s.height,
+        };
+        let mut out = vec![0u8; 1 << 20];
+        let encoded = frame.finish_from_host(&source, &mut out);
+        let what = format!("codec {} profile {bit:#x} frame {index}", entry.codec);
+        match (index, encoded) {
+            (0, encoded) => assert!(encoded.is_err(), "{what}: {encoded:?}"),
+            (1, Ok(encoded)) => {
+                assert!(
+                    encoded.keyframe && encoded.parameter_sets,
+                    "{what}: {encoded:?}"
+                );
+            }
+            (_, Ok(encoded)) => assert!(!encoded.overflow, "{what}: {encoded:?}"),
+            (_, Err(error)) => panic!("{what}: {error}"),
+        }
+    }
+}
+
+/// An encode's settings are held to their profile's own config's rate controls, not the
+/// entry's, which lists those of any of the codec's configs: on a driver whose H.264 High config
+/// lists CQP, CBR and VBR and whose Main config lists CQP alone, CBR and VBR are refused for Main
+/// as they are checked, and taken for High; a rate held to a hard limit is taken for Main, whose
+/// constant QP the VA crate's own rate control picks; and a config that lists no rate control
+/// takes none.
+#[test]
+fn a_rate_control_is_held_to_its_profiles_own_config() {
+    let with = |profile, rate_control| {
+        let mut s = support(profile, 4096, 4096);
+        s.capabilities.rate_control = rate_control;
+        s
+    };
+    let supports = [
+        with(
+            EncodeProfile::H264High,
+            Some(VA_RC_CQP | VA_RC_CBR | VA_RC_VBR),
+        ),
+        with(EncodeProfile::H264Main, Some(VA_RC_CQP)),
+        with(EncodeProfile::H264ConstrainedBaseline, None),
+    ];
+    let asked = |rate_control, flags| RgfxVideoEncodeSettings {
+        rate_control,
+        flags,
+        ..settings(RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_H264_MAIN)
+    };
+    let takes = |profile, rate_control, flags| {
+        profile_takes_rate(&supports, profile, &asked(rate_control, flags)).is_ok()
+    };
+    for rate in [
+        RGFX_VIDEO_RATE_CQP,
+        RGFX_VIDEO_RATE_CBR,
+        RGFX_VIDEO_RATE_VBR,
+    ] {
+        assert!(
+            takes(EncodeProfile::H264High, rate, 0),
+            "High, rate control {rate}"
+        );
+    }
+    assert!(takes(EncodeProfile::H264Main, RGFX_VIDEO_RATE_CQP, 0));
+    for rate in [RGFX_VIDEO_RATE_CBR, RGFX_VIDEO_RATE_VBR] {
+        assert!(
+            !takes(EncodeProfile::H264Main, rate, 0),
+            "Main, rate control {rate}"
+        );
+        assert!(
+            takes(EncodeProfile::H264Main, rate, RGFX_VIDEO_ENCODE_HARD_LIMIT),
+            "Main, rate control {rate} held to a hard limit"
+        );
+    }
+    for rate in [RGFX_VIDEO_RATE_CQP, RGFX_VIDEO_RATE_CBR] {
+        for flags in [0, RGFX_VIDEO_ENCODE_HARD_LIMIT] {
+            assert!(
+                !takes(EncodeProfile::H264ConstrainedBaseline, rate, flags),
+                "Constrained Baseline, rate control {rate}, flags {flags:#x}"
+            );
+        }
+    }
 }

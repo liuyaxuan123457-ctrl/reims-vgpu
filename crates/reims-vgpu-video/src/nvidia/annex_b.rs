@@ -108,7 +108,8 @@ enum Codec {
     Hevc(HevcDecoder<NvdecHevc>),
     /// Boxed: its eight slots' state is far larger than the other decoders.
     Av1(Box<Av1Decoder<NvdecAv1>>),
-    Vp9(Vp9Decoder<NvdecVp9>),
+    /// Boxed, as AV1's.
+    Vp9(Box<Vp9Decoder<NvdecVp9>>),
 }
 
 /// How an [`AnnexBDecoder`]'s pictures reached NVDEC: as a run of their
@@ -147,7 +148,10 @@ impl AnnexBDecoder {
                 NvdecAv1::new(Arc::clone(gpu)),
                 limits,
             ))),
-            AnnexBCodec::Vp9 => Codec::Vp9(Vp9Decoder::new(NvdecVp9::new(Arc::clone(gpu)))),
+            AnnexBCodec::Vp9 => {
+                let decoder = Vp9Decoder::new(NvdecVp9::new(Arc::clone(gpu)));
+                Codec::Vp9(Box::new(decoder))
+            }
         };
         Self {
             codec,
@@ -329,6 +333,7 @@ impl AnnexBDecoder {
                 },
                 failures: self.failures.clone(),
                 on_failed,
+                rows: 0,
             }),
         )
     }
@@ -367,6 +372,34 @@ pub struct MemoryPlane<'a> {
     pub row_bytes: usize,
     /// Its rows.
     pub rows: u32,
+}
+
+/// Why a picture was not written into memory by the GPU's copies
+/// ([`AnnexBPicture::write_into`]).
+#[derive(Debug)]
+pub struct Unwritten {
+    /// Why, for the log.
+    pub why: String,
+    /// A plane ran past the bytes the registration kept for its memory's
+    /// identity pinned: a registration of an earlier mapping of that
+    /// identity, of another length. Refused before any copy, which would
+    /// have reached pages CUDA did not pin, so nothing was written.
+    pub past_registration: bool,
+}
+
+impl From<String> for Unwritten {
+    fn from(why: String) -> Self {
+        Self {
+            why,
+            past_registration: false,
+        }
+    }
+}
+
+impl std::fmt::Display for Unwritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
 }
 
 /// A plane of the GPU's own memory a picture is written into by a copy within the GPU
@@ -449,6 +482,10 @@ pub struct AnnexBPicture {
     /// Whether its writes and read backs fail a decode NVDEC answers failed, or
     /// copy it as NVDEC left it ([`AnnexBDecoder::copy_failed_pictures`]).
     on_failed: OnFailed,
+    /// The rows from the crop's first its writes and read back may take, the
+    /// coded rows below the crop among them, where more than the crop's
+    /// ([`Self::take_rows`]); 0 takes the crop's alone.
+    rows: u32,
 }
 
 impl AnnexBPicture {
@@ -530,26 +567,42 @@ impl AnnexBPicture {
         Ok(())
     }
 
-    /// The crop at `size`: the stream's, from its corner, `size` at most.
+    /// Lets its writes and read back take `rows` rows from the crop's first,
+    /// where `size` asks as many: the crop's, and below them the picture's
+    /// coded rows, as many as it holds, which the crop leaves out (H.264's
+    /// 1080-row crop of a 1088-row coded picture). A surface that holds a
+    /// coded picture's rows below its crop takes them so, as a Mac's
+    /// decoder writes them there. Fewer rows than the crop's are taken as
+    /// the crop's.
+    pub fn take_rows(&mut self, rows: u32) {
+        self.rows = rows;
+    }
+
+    /// The crop at `size`: the stream's, from its corner, `size` at most;
+    /// and, where [`Self::take_rows`] lets it, as many rows below it as
+    /// `size` asks and the picture holds (the copies cut a crop to the
+    /// picture's coded size).
     fn crop_at(&self, (width, height): (u32, u32)) -> Crop {
         Crop {
             width: width.min(self.crop.width),
-            height: height.min(self.crop.height),
+            height: height.min(self.crop.height.max(self.rows)),
             ..self.crop
         }
     }
 
-    /// Waits for the picture's decode and writes `size` of its crop into
-    /// `luma` and `chroma` by the GPU's copies, each plane's rows alone, as
-    /// much as fits: one `cuMemcpy2D` a plane from the mapped picture into
+    /// Waits for the picture's decode and writes `size` of its crop (and of
+    /// the coded rows below it, [`Self::take_rows`]) into `luma` and
+    /// `chroma` by the GPU's copies, each plane's rows alone, as much as
+    /// fits: one `cuMemcpy2D` a plane from the mapped picture into
     /// the memory's view, registered with CUDA once per mapping (module
     /// docs). The outer `Err` is the picture's: a decode NVDEC failed (but
     /// for one copied as NVDEC left it, [`Self::copied_failed`]), or work not
     /// done by its deadline, which keeps `hold` and the registrations until
     /// the GPU is done. The inner `Err` says why the
     /// memory could not be written so: a view CUDA does not register, a
-    /// plane past its memory, or a copy that failed, after which the planes
-    /// may hold part of the picture.
+    /// plane past its memory or past what its registration pinned
+    /// ([`Unwritten::past_registration`]), both before any copy, or a copy
+    /// that failed, after which the planes may hold part of the picture.
     ///
     /// # Safety
     ///
@@ -562,9 +615,9 @@ impl AnnexBPicture {
         luma: MemoryPlane<'_>,
         chroma: MemoryPlane<'_>,
         hold: Box<dyn Any + Send>,
-    ) -> Result<Result<(), String>, Error> {
+    ) -> Result<Result<(), Unwritten>, Error> {
         if let Some(why) = self.refuse_two_planes() {
-            return Ok(Err(why));
+            return Ok(Err(why.into()));
         }
         let gpu = self.picture.gpu();
         let mut written: Vec<Box<dyn Any + Send>> = vec![hold];
@@ -572,7 +625,7 @@ impl AnnexBPicture {
         for plane in [luma, chroma] {
             let registration = match crate::nvidia::zero_copy::registered(gpu, plane.memory) {
                 Ok(registration) => registration,
-                Err(why) => return Ok(Err(why)),
+                Err(why) => return Ok(Err(why.into())),
             };
             let place = (
                 plane.offset,
@@ -582,11 +635,25 @@ impl AnnexBPicture {
             );
             let end = match plane_end(place, plane.memory.length()) {
                 Ok(end) => end,
-                Err(why) => return Ok(Err(why)),
+                Err(why) => return Ok(Err(why.into())),
             };
+            // The registration is the one kept for the memory's identity,
+            // made for the mapping of that identity it first met: a plane
+            // past what it pinned is never copied.
+            let pinned = registration.pinned();
+            if end > pinned {
+                return Ok(Err(Unwritten {
+                    why: format!(
+                        "the registration kept for a plane's memory pinned {pinned} bytes, and \
+                         the plane runs to {end}"
+                    ),
+                    past_registration: true,
+                }));
+            }
             destinations.push(Destination {
-                // SAFETY: the offset is inside the memory (just checked),
-                // which lies inside the registered view from its first byte.
+                // SAFETY: the plane's rows are inside the memory and inside
+                // the bytes its registration pinned from its first byte (both
+                // just checked).
                 at: Memory::Host(unsafe { registration.first().as_ptr().add(plane.offset) }),
                 len: end - plane.offset,
                 bytes_per_row: plane.bytes_per_row,
@@ -610,7 +677,7 @@ impl AnnexBPicture {
         };
         match copied {
             Ok(Ok(())) => Ok(Ok(())),
-            Ok(Err(error)) => Ok(Err(format!("the GPU's copy failed: {error}"))),
+            Ok(Err(error)) => Ok(Err(format!("the GPU's copy failed: {error}").into())),
             Err(error) => Err(self.failures.noted(error)),
         }
     }
@@ -722,9 +789,10 @@ impl AnnexBPicture {
         }
     }
 
-    /// Waits for the picture's decode and reads `size` of its crop back
-    /// into the decoder's staging memory, each plane's rows packed, for the
-    /// CPU to copy. `Err` as [`Self::write_into`]'s outer one.
+    /// Waits for the picture's decode and reads `size` of its crop (and of
+    /// the coded rows below it, [`Self::take_rows`]) back into the
+    /// decoder's staging memory, each plane's rows packed, for the CPU to
+    /// copy. `Err` as [`Self::write_into`]'s outer one.
     pub fn read_back(&self, size: (u32, u32)) -> Result<ReadBack<'_>, Error> {
         let deadline = Deadline::default();
         (self

@@ -31,7 +31,8 @@
 //!   and their full-range twins), before its reply. A second `dsta` is answered
 //!   `kVTVideoDecoderBadDataErr`, and the session goes on as the first left it.
 //! - **`dfrm`** decodes one sample: the host asks the guest for an output buffer (`Dbuf`, waiting
-//!   [`BUFFER_REPLY_WAIT`]), which lends the buffer's surface; the backend decodes the sample's
+//!   [`BUFFER_REPLY_WAIT`]), which lends the buffer's surface, and whose reply past the wait has
+//!   its buffer named unused (`Dfub`) and its surface let go of; the backend decodes the sample's
 //!   access unit into it and returns once the picture is there; the host emits the frame
 //!   (`Demt`, waiting [`EMIT_REPLY_WAIT`]) and lets go of the surface (`rels`). A frame that does
 //!   not decode is emitted with the backend's status and no buffer, and its buffer named unused
@@ -40,9 +41,13 @@
 //!   which the backend splits itself (`crate::codec::vp9::superframe`). The `dfrm` reply says noErr, with
 //!   `kVTDecodeInfo_Asynchronous` for a frame sent with the asynchronous flag, whose reply goes
 //!   as soon as its buffer is in hand. With no decoder (before `dsta`, after one refused, after
-//!   `dinv`) it answers [`NO_DECODER`] and sends nothing else.
+//!   `dinv`, and after a reopen refused, for a sample with no description: below) it answers
+//!   [`NO_DECODER`] and sends nothing else.
 //! - A sample buffer whose format description carries another configuration record reopens the
-//!   decoder from that sample.
+//!   decoder from that sample. A reopen the backend refuses fails that frame (its `Demt` carries
+//!   the refusal), and the next sample that carries a description, the session's first one
+//!   included, tries the open again. Until one opens, a sample with none answers
+//!   [`NO_DECODER`].
 //! - **Tiles** (a `VTTileDecompressionSession`'s, such as CMPhoto's for a HEIC image's grid):
 //!   `dsts` starts a tile session on its format description (`,fds`) where the backend decodes
 //!   tiles into regions ([`BackendDecoder::tile_limits`]), sending `TDrs` first: the attributes
@@ -52,19 +57,30 @@
 //!   it), so a session's tiles land only in the format `TDrs` names, laid out as the guest lent
 //!   each buffer.
 //!   `dtil` decodes one tile's sample (`,sbf`, in fragments as `dfrm`'s) into the one surface it
-//!   lends: the `,tcd` columns and rows of the tile's picture from `,tco` land at `,obp` in it
+//!   lends, with whichever fragment, each fragment's lends held until its last fragment's job: the `,tcd` columns and rows of the tile's picture from `,tco` land at `,obp` in it
 //!   ([`TileRegion`]). The host emits the tile (`TDem`: its `,til`, status, info flags and the
 //!   buffer's `,uiu`, waiting [`EMIT_REPLY_WAIT`]) before the reply, which says noErr, and lets
 //!   go of the surface. Tiles decode in order, one a `dtil`, so `dtfi` has none left to finish.
 //! - **The rest**: `dsup` lists `UsingHardwareAcceleratedVideoDecoder` (true, read-only),
 //!   `RealTime` and `MaximizePowerEfficiency` (taken); `dcop` and `dset` answer them;
 //!   `Paravirtualized` is the guest's own, and a `dset` of it gets no reply; `dcan` answers
-//!   whether the decoder goes on with another format description; `dinv` drops the decoder;
-//!   `dfin`, `dmul` and `dsav` answer `kVTUnimplementedErr`.
+//!   whether the decoder goes on with another format description: one of the same codec, NAL
+//!   unit length and size, which a reopen takes, so that it answers no to a stream the host
+//!   would refuse at `dsta` and the guest's VideoToolbox makes a new session for it; `dinv`
+//!   drops the decoder;
+//!   `dfin` (FinishDelayedFrames) answers noErr, as every frame sent before it is out by then:
+//!   the session reads its messages in order, and a `dfrm` emits its frame or its failure
+//!   before the next message is read; `dmul` and `dsav` answer `kVTUnimplementedErr`.
 //!
 //! A message for a surface the session does not hold, and a surface lent with a message that
 //! takes none, is let go of at once (`rels`): the guest's kext holds each surface it lent until
 //! the host lets go of it.
+//!
+//! **Its counts.** A session counts what its frames handed the guest ([`Emitted`]), from its own
+//! state, with no pixel read, and logs them at `info` as it ends: frames emitted with the buffer
+//! their picture landed in, frames emitted dropped with no picture decoded, and frames emitted
+//! with a failure status. Only the first hand the guest a picture: the others carry no buffer,
+//! so on this route the guest is never handed a buffer no picture landed in.
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -80,7 +96,6 @@ use crate::codec::vp9::{self, config::VpCodecConfiguration};
 use crate::core::backend::{Chroma, PixelFormat};
 use crate::core::fourcc::FourCc;
 use crate::core::runtime::Runtime;
-use crate::paravirt::WireError;
 use crate::paravirt::host::Codec;
 use crate::paravirt::image_description::{
     AV1_CONFIGURATION, AVC_CONFIGURATION, HEVC_CONFIGURATION, ImageDescription, VP_CONFIGURATION,
@@ -91,8 +106,10 @@ use crate::paravirt::message::{
 use crate::paravirt::names;
 use crate::paravirt::plist::Value;
 use crate::paravirt::sample_buffer::{SampleBuffer, SerializedFormatDescription};
-use crate::paravirt::session::{GuestReply, Job, LentSurface, Link, Session, Shared};
+use crate::paravirt::session::{GuestReply, Job, Late, LentSurface, Link, Session, Shared};
 use crate::paravirt::status::{self, OsStatus};
+use crate::paravirt::{MESSAGE_UNREAD, WireError};
+use crate::video_delay::{self, Point};
 
 /// How long a `Dbuf` waits for the guest's buffer.
 pub const BUFFER_REPLY_WAIT: Duration = Duration::from_millis(1100);
@@ -123,6 +140,98 @@ pub const TILE_PIXEL_ALIGNMENT: u32 = 8;
 pub const TILE_BYTE_ALIGNMENT: u32 = 64;
 /// The bytes of a 10-bit sample, which bound an output buffer's row by the widest tile.
 const WIDEST_SAMPLE_BYTES: u32 = 2;
+
+/// The least row alignment `Dpba` picks for a decoder's output buffers ([`output_row_alignment`]).
+const LEAST_ROW_ALIGNMENT: u32 = 512;
+/// The greatest row alignment `Dpba` picks: a page, at which every row, and so every height's
+/// rows, are whole pages.
+const PAGE_ROW_ALIGNMENT: u32 = 4096;
+/// The row alignments `Dpba` picks from for a decoder's output buffers (CoreVideo's documented
+/// `kCVPixelBufferBytesPerRowAlignmentKey`), least first ([`output_row_alignment`]).
+const OUTPUT_ROW_ALIGNMENTS: [u32; 4] = [LEAST_ROW_ALIGNMENT, 1024, 2048, PAGE_ROW_ALIGNMENT];
+/// The plane alignment `Dpba` asks (CoreVideo's documented `kCVPixelBufferPlaneAlignmentKey`): a
+/// page, so that each plane starts one ([`output_row_alignment`]).
+const OUTPUT_PLANE_ALIGNMENT: u32 = 4096;
+/// The row alignment `TDrs` asks of a tile session's output buffers, whose size the guest picks
+/// (no picture's size to pick by, as [`output_row_alignment`] does): the least of
+/// [`OUTPUT_ROW_ALIGNMENTS`].
+const TILE_ROW_ALIGNMENT: u32 = LEAST_ROW_ALIGNMENT;
+
+/// The row alignment `Dpba` asks for a decoder's output buffers of `width` by `height` pictures
+/// whose luma samples are `sample_bytes` bytes, with [`OUTPUT_PLANE_ALIGNMENT`]: the least of
+/// [`OUTPUT_ROW_ALIGNMENTS`] at which the luma plane's rows, `width` times `sample_bytes` rounded
+/// up to it, times `height` are whole pages; a function of the stream's size and depth alone.
+/// So the buffer lies as the host's drivers write it in place, by their video processing
+/// (`vaapi`'s zero copy), with no copy by the CPU: radeonsi imports rows of a multiple of 256
+/// bytes and planes 256 bytes apart; iHD writes a luma plane at its dma-buf's first byte alone
+/// and a chroma plane whole rows after it (`docs/video/bugs.md`, U26), which the chroma plane, on
+/// the page after the luma's rows, is where those rows are whole pages. 512 does that for every
+/// height that is a multiple of 8; 4096, for every height.
+/// **Measured** in an arm64 macOS 26 guest (2026-12-03, m3-max-84840, a `CVPixelBufferPool` of
+/// these attributes, as the guest's VideoToolbox makes its output buffers from `Dpba`'s): at 512
+/// and a page, the luma plane at the buffer's second page and the chroma plane right after the
+/// luma's rows, rows of 2048, 4096 and 1536 bytes for `420v` at 1920x1080, 3840x2160 and
+/// 1280x720, and of 4096, 7680 and 2560 for `x420`. The 64 and 256 asked before gave rows of the
+/// picture's own bytes, rounded to 64, and a luma plane 512 bytes into the buffer's first page,
+/// which iHD writes no picture into, nor radeonsi a 1920-wide 8-bit one.
+///
+/// What it costs: rows of the alignment it picks over the 64-byte rows asked before, the buffer's
+/// bytes nearly in proportion. From 540 rows up, no size tried passes 2 times (1366x766 at 10
+/// bits is the most, 1.49 times; 3840x2160 at 8 bits, 1.07). Small pictures whose height has few
+/// factors of 2, or whose rows are under 256 bytes, cost the most: the worst is 240x135 at 8 bits,
+/// whose odd height takes rows of 4096 for its 256, 16 times, 810 KiB a buffer for 50 KiB; then
+/// 160x90 (10.7 times), 64x64 (8), 400x258 (4.6), 128x72 and 480x270 (4), 320x180 (3.2) and
+/// 176x144 (2.7), each under 1 MiB a buffer.
+pub(crate) fn output_row_alignment(width: u32, height: u32, sample_bytes: u32) -> u32 {
+    let row = u64::from(width) * u64::from(sample_bytes);
+    let page = u64::from(OUTPUT_PLANE_ALIGNMENT);
+    OUTPUT_ROW_ALIGNMENTS
+        .into_iter()
+        .find(|&alignment| {
+            (row.next_multiple_of(u64::from(alignment)) * u64::from(height)).is_multiple_of(page)
+        })
+        .unwrap_or(PAGE_ROW_ALIGNMENT)
+}
+
+/// The row and plane alignments the guest's output buffers are asked in, `Dpba`'s and `TDrs`'s
+/// `BytesPerRowAlignment` and `PlaneAlignment` (CoreVideo's documented
+/// `kCVPixelBufferBytesPerRowAlignmentKey` and `kCVPixelBufferPlaneAlignmentKey`): each arm's
+/// own ([`Backend::output_alignment`], [`Backend::tile_alignment`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputAlignment {
+    /// `BytesPerRowAlignment`.
+    pub row: u32,
+    /// `PlaneAlignment`.
+    pub plane: u32,
+}
+
+impl OutputAlignment {
+    /// The rows and planes of 64 and 256 bytes, which put a picture's rows at its own bytes
+    /// rounded to 64 and its luma plane 512 bytes into the buffer's first page (**measured**,
+    /// m3-max-84840, the module doc of [`output_row_alignment`]): for an arm that writes the lent
+    /// pages by a copy of its own at any pitch.
+    pub const PICTURES_OWN: OutputAlignment = OutputAlignment {
+        row: 64,
+        plane: 256,
+    };
+
+    /// A decoder's output buffers of `width` by `height` pictures whose luma samples are
+    /// `sample_bytes` bytes, laid as the host's drivers write them in place
+    /// ([`output_row_alignment`], [`OUTPUT_PLANE_ALIGNMENT`]).
+    pub fn in_place_of_drivers(width: u32, height: u32, sample_bytes: u32) -> OutputAlignment {
+        OutputAlignment {
+            row: output_row_alignment(width, height, sample_bytes),
+            plane: OUTPUT_PLANE_ALIGNMENT,
+        }
+    }
+
+    /// A tile session's output buffers, laid as the host's drivers write them in place
+    /// ([`TILE_ROW_ALIGNMENT`], [`OUTPUT_PLANE_ALIGNMENT`]).
+    pub const TILES_IN_PLACE_OF_DRIVERS: OutputAlignment = OutputAlignment {
+        row: TILE_ROW_ALIGNMENT,
+        plane: OUTPUT_PLANE_ALIGNMENT,
+    };
+}
 
 /// The property the guest's VideoToolbox keeps for itself.
 const PARAVIRTUALIZED: &str = "Paravirtualized";
@@ -213,6 +322,19 @@ pub trait Backend: Send + Sync {
                 .then(|| "the arm decodes no range extensions pictures".to_owned())
         }
     }
+
+    /// The alignments `Dpba` asks the guest's output buffers of `width` by `height` pictures,
+    /// whose luma samples are `sample_bytes` bytes, in. The default lays them as the host's
+    /// drivers write them in place ([`OutputAlignment::in_place_of_drivers`]).
+    fn output_alignment(&self, width: u32, height: u32, sample_bytes: u32) -> OutputAlignment {
+        OutputAlignment::in_place_of_drivers(width, height, sample_bytes)
+    }
+
+    /// The alignments `TDrs` asks a tile session's output buffers in. The default lays them as
+    /// the host's drivers write them in place ([`OutputAlignment::TILES_IN_PLACE_OF_DRIVERS`]).
+    fn tile_alignment(&self) -> OutputAlignment {
+        OutputAlignment::TILES_IN_PLACE_OF_DRIVERS
+    }
 }
 
 /// What a stream's SPS, or VP9's `vpcC`, says it is: what a refusal of it names
@@ -241,9 +363,10 @@ pub struct Stream {
 /// One open decoder, called on its session's thread, one call at a time.
 pub trait BackendDecoder: Send {
     /// Decodes `access_unit`, NAL units in Annex-B form, or a VP9 sample whole, after
-    /// `parameter_sets` (the record's, Annex-B, at the first decode of a configuration; else, and
-    /// for VP9, empty), into `output`, and returns once the picture is there, or the status the
-    /// guest sees for a sample that does not decode.
+    /// `parameter_sets` (the record's, Annex-B, at the first decode of a configuration, and again
+    /// at each next one until a decode does not fail; else, and for VP9, empty), into `output`,
+    /// and returns once the picture is there, or the status the guest sees for a sample that does
+    /// not decode.
     fn decode(
         &mut self,
         parameter_sets: &[u8],
@@ -298,6 +421,9 @@ pub(crate) fn start(
             fragments: Vec::new(),
             discarding: false,
             tiles: None,
+            emitted: Emitted::default(),
+            unmade: false,
+            fragment_surfaces: Vec::new(),
         }
         .run();
     })
@@ -316,7 +442,8 @@ struct TileSession {
     decoder: Box<dyn BackendDecoder>,
     /// The bytes before each NAL unit of the tiles' samples.
     length_size: u8,
-    /// The configuration's parameter sets in Annex-B form, for its first decode; empty after it.
+    /// The configuration's parameter sets in Annex-B form, for its first decode that does not
+    /// fail; empty after it.
     parameter_sets: Vec<u8>,
 }
 
@@ -339,7 +466,8 @@ struct Worker {
     config: Option<DecoderConfig>,
     /// The bytes before each NAL unit of the configuration's samples.
     length_size: u8,
-    /// The configuration's parameter sets in Annex-B form, for its first decode; empty after it.
+    /// The configuration's parameter sets in Annex-B form, for its first decode that does not
+    /// fail; empty after it.
     parameter_sets: Vec<u8>,
     /// Whether a `dsta` was answered.
     started: bool,
@@ -351,16 +479,79 @@ struct Worker {
     discarding: bool,
     /// The tile session a `dsts` started.
     tiles: Option<TileSession>,
+    /// What its frames handed the guest, logged at its end.
+    emitted: Emitted,
+    /// Whether the decoder is gone because a sample's description did not reopen it: a later
+    /// sample that carries a description opens it again (module doc).
+    unmade: bool,
+    /// The surfaces a `dtil`'s fragments so far lent, the tile's until its last fragment.
+    fragment_surfaces: Vec<Arc<dyn LentSurface>>,
+}
+
+/// What a session's frames handed the guest, by class (the module docs, "Its counts").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Emitted {
+    /// Frames emitted with the buffer their picture landed in.
+    landed: u64,
+    /// Frames emitted dropped, no picture decoded for them, with no buffer.
+    dropped: u64,
+    /// Frames emitted with a failure status, with no buffer.
+    failed: u64,
+}
+
+impl Emitted {
+    /// Counts a frame emitted with `status` and `buffer`.
+    fn note(&mut self, status: OsStatus, buffer: Option<GuestUuid>) {
+        match buffer {
+            Some(_) => self.landed += 1,
+            None if status == status::NO_ERROR => self.dropped += 1,
+            None => self.failed += 1,
+        }
+    }
+
+    /// The session's end line, where it emitted a frame.
+    fn line(&self) -> Option<String> {
+        let Emitted {
+            landed,
+            dropped,
+            failed,
+        } = *self;
+        (landed + dropped + failed > 0).then(|| {
+            format!(
+                "hardware video: a VideoToolbox decoder session ended: {landed} frames emitted \
+                 with their picture, {dropped} dropped with no picture decoded, {failed} failed; \
+                 no buffer without its picture handed the guest"
+            )
+        })
+    }
 }
 
 impl Worker {
     fn run(mut self) {
         while let Ok(job) = self.jobs.recv() {
-            if let Err(error) = self.handle(&job.bytes, &job.surfaces) {
-                log::warn!("hardware video: a VideoToolbox message the host cannot read: {error}");
+            let mut surfaces = job.surfaces;
+            // Past the device's reset, which closed the session, no message is carried out: none
+            // writes the guest's memory.
+            let handled = if self.shared.closed() {
+                Ok(())
+            } else {
+                self.handle(&job.bytes, &mut surfaces)
+            };
+            if let Err(error) = handled {
+                self.shared.count(MESSAGE_UNREAD);
+                log::warn!(
+                    kind:% = error;
+                    "hardware video: a VideoToolbox message the host cannot read: {error} \
+                     ({MESSAGE_UNREAD}; the rest are counted)"
+                );
             }
-            // A session's own messages lend nothing it keeps.
-            self.shared.let_go(&job.surfaces);
+            // What a message lent and the session did not keep goes back.
+            self.shared.let_go(&surfaces);
+        }
+        self.shared
+            .let_go(&std::mem::take(&mut self.fragment_surfaces));
+        if let Some(line) = self.emitted.line() {
+            log::info!("{line}");
         }
     }
 
@@ -384,7 +575,7 @@ impl Worker {
         Ok(())
     }
 
-    fn handle(&mut self, bytes: &[u8], surfaces: &[Arc<dyn LentSurface>]) -> Handled {
+    fn handle(&mut self, bytes: &[u8], surfaces: &mut Vec<Arc<dyn LentSurface>>) -> Handled {
         let message = Message::parse(bytes)?;
         let kind = message.header().message_type;
         match &kind.to_be_bytes() {
@@ -397,12 +588,15 @@ impl Worker {
             b"dcan" => self.can_accept(&message),
             b"dinv" => {
                 self.decoder = None;
+                self.unmade = false;
                 self.reply_status(&message, status::NO_ERROR)
             }
             b"dsts" => self.start_tiles(&message),
             b"dtil" => self.decode_tile(bytes, message.header(), surfaces),
             b"dtfi" => self.reply_status(&message, status::NO_ERROR),
-            b"dfin" | b"dsav" => self.reply_status(&message, status::UNIMPLEMENTED),
+            // Every frame sent before it is out (the module doc).
+            b"dfin" => self.reply_status(&message, status::NO_ERROR),
+            b"dsav" => self.reply_status(&message, status::UNIMPLEMENTED),
             _ => {
                 log::warn!("hardware video: an unknown decoder message {kind}");
                 self.reply_status(&message, status::UNIMPLEMENTED)
@@ -452,6 +646,7 @@ impl Worker {
         let decoder = self.backend.open(config)?;
         self.send_buffer_attributes(config, format);
         self.decoder = Some(decoder);
+        self.unmade = false;
         self.config = Some(config.clone());
         self.length_size = record.length_size;
         self.parameter_sets = record.parameter_sets;
@@ -460,8 +655,14 @@ impl Worker {
 
     /// `Dpba`: the attributes the guest's output buffers are to have: the format the picture
     /// lands in, the description's size, IOSurface backing, which the host needs to reach them,
-    /// and the row and plane alignments and cache mode a hardware decoder's buffers have.
+    /// the row and plane alignments the backend asks ([`Backend::output_alignment`]), and the
+    /// cache mode a hardware decoder's buffers have.
     fn send_buffer_attributes(&self, config: &DecoderConfig, format: PixelFormat) {
+        let alignment = self.backend.output_alignment(
+            config.width,
+            config.height,
+            if format.bit_depth() > 8 { 2 } else { 1 },
+        );
         let attributes = Value::dictionary([
             (
                 "PixelFormatType",
@@ -470,8 +671,11 @@ impl Worker {
             ("Width", Value::Integer(i64::from(config.width))),
             ("Height", Value::Integer(i64::from(config.height))),
             ("IOSurfaceProperties", Value::Dictionary(Vec::new())),
-            ("BytesPerRowAlignment", Value::Integer(64)),
-            ("PlaneAlignment", Value::Integer(256)),
+            (
+                "BytesPerRowAlignment",
+                Value::Integer(i64::from(alignment.row)),
+            ),
+            ("PlaneAlignment", Value::Integer(i64::from(alignment.plane))),
             (
                 "PreferRealTimeCacheModeIfEveryoneDoes",
                 Value::Boolean(true),
@@ -511,7 +715,14 @@ impl Worker {
             sent: false,
             info,
         };
-        if self.decoder.is_none() {
+        // After a reopen that failed, a sample that carries a description opens the decoder
+        // again (the module doc).
+        let reopens = self.unmade
+            && sample
+                .format_description
+                .as_ref()
+                .is_some_and(|format| config_from_format(format).is_some());
+        if self.decoder.is_none() && !reopens {
             reply.info = 0;
             self.send_frame_reply(&mut reply, NO_DECODER);
             return Ok(());
@@ -597,23 +808,29 @@ impl Worker {
     }
 
     /// `TDrs`: the attributes the guest's output buffers are to have (the format the tiles land
-    /// in, IOSurface backing, and a hardware decoder's row and plane alignments), and the tiles
-    /// the session decodes: the backend's largest and smallest picture, [`TILE_PIXEL_ALIGNMENT`],
-    /// [`TILE_BYTE_ALIGNMENT`], and rows of an output buffer up to the widest tile's.
+    /// in, IOSurface backing, and the row and plane alignments the backend asks,
+    /// [`Backend::tile_alignment`]), and the tiles the session decodes: the backend's largest and
+    /// smallest picture, [`TILE_PIXEL_ALIGNMENT`], [`TILE_BYTE_ALIGNMENT`], and rows of an output
+    /// buffer up to the widest tile's, at the row alignment asked, so that a buffer as wide as
+    /// the widest tile has rows within them.
     fn send_tile_requirements(&self, format: PixelFormat, limits: TileLimits) {
+        let alignment = self.backend.tile_alignment();
         let attributes = Value::dictionary([
             (
                 "PixelFormatType",
                 Value::Array(vec![Value::Integer(i64::from(format.fourcc().0))]),
             ),
             ("IOSurfaceProperties", Value::Dictionary(Vec::new())),
-            ("BytesPerRowAlignment", Value::Integer(64)),
-            ("PlaneAlignment", Value::Integer(256)),
+            (
+                "BytesPerRowAlignment",
+                Value::Integer(i64::from(alignment.row)),
+            ),
+            ("PlaneAlignment", Value::Integer(i64::from(alignment.plane))),
         ]);
         let widest_row = limits
             .max_width
             .saturating_mul(WIDEST_SAMPLE_BYTES)
-            .next_multiple_of(TILE_BYTE_ALIGNMENT);
+            .next_multiple_of(TILE_BYTE_ALIGNMENT.max(alignment.row));
         let requirements = Value::dictionary([
             (
                 "MaximumCanvasRowBytes",
@@ -668,16 +885,29 @@ impl Worker {
     }
 
     /// `dtil`: decodes one tile into the surface it lends, emits it, then replies (the module
-    /// doc). Fragments are kept as `dfrm`'s.
+    /// doc). Fragments are kept as `dfrm`'s, and what each lends is kept with them, the tile's:
+    /// it joins `surfaces`, the last fragment's, which go back once the job is done.
     fn decode_tile(
         &mut self,
         bytes: &[u8],
         last: MessageHeader,
-        surfaces: &[Arc<dyn LentSurface>],
+        surfaces: &mut Vec<Arc<dyn LentSurface>>,
     ) -> Handled {
-        let Some(whole) = self.gather(bytes, last)? else {
-            return Ok(());
+        let whole = match self.gather(bytes, last) {
+            Ok(Some(whole)) => whole,
+            Ok(None) => {
+                self.fragment_surfaces.append(surfaces);
+                return Ok(());
+            }
+            Err(error) => {
+                surfaces.append(&mut self.fragment_surfaces);
+                return Err(error);
+            }
         };
+        // The tile's surfaces: its earlier fragments', first, then its last's.
+        let mut lent = std::mem::take(&mut self.fragment_surfaces);
+        lent.append(surfaces);
+        *surfaces = lent;
         let message = Message::parse(&whole)?;
         let tile = message.s64(names::TILE)?.unwrap_or(0);
         let origin =
@@ -737,6 +967,7 @@ impl Worker {
     /// `TDem`: the tile's status, and its output buffer; the guest's answer is waited for and not
     /// read.
     fn emit_tile(&mut self, tile: i64, status: OsStatus, buffer: Option<GuestUuid>) {
+        video_delay::at(Point::Answer).wait();
         let sent = self.request(names::EMIT_DECODED_TILE, EMIT_REPLY_WAIT, |message| {
             message.s64(names::TILE, tile);
             message.s32(names::ERROR, status);
@@ -756,11 +987,12 @@ impl Worker {
             .format_description
             .as_ref()
             .and_then(config_from_format)
-            .filter(|config| Some(config) != self.config.as_ref())
+            .filter(|config| self.decoder.is_none() || Some(config) != self.config.as_ref())
             .map(|config| self.open(&config));
         let access_unit = match reopened {
             Some(Err(status)) => {
                 self.decoder = None;
+                self.unmade = true;
                 Err(status)
             }
             _ => sample
@@ -784,6 +1016,11 @@ impl Worker {
             Some(decoder) => decoder.decode(&parameter_sets, &au, &*buffer.surface),
             None => Err(status::VIDEO_DECODER_MALFUNCTION),
         });
+        if decoded.is_err() {
+            // The next frame gets the parameter sets this one did not land with, as a tile does:
+            // an arm that makes its decoder from them at the first decode makes it at the next.
+            self.parameter_sets = parameter_sets;
+        }
         match decoded {
             Ok(Decoded::Landed) => {
                 self.emit(frame, status::NO_ERROR, reply.info, Some(buffer.uuid))
@@ -824,15 +1061,32 @@ impl Worker {
         wait: Duration,
         fill: impl FnOnce(&mut MessageWriter),
     ) -> Result<GuestReply, OsStatus> {
+        self.request_then(kind, wait, fill, None)
+    }
+
+    /// [`Self::request`], and `then` for its reply past the wait ([`Shared::request_then`]).
+    fn request_then(
+        &self,
+        kind: FourCc,
+        wait: Duration,
+        fill: impl FnOnce(&mut MessageWriter),
+        then: Option<Late>,
+    ) -> Result<GuestReply, OsStatus> {
         let (id, message) = self.shared.request_message(kind, fill);
-        (self.shared).request(&*self.runtime, id, &[], &message.finish(), wait)
+        let last = message.finish();
+        (self.shared).request_then(&*self.runtime, id, &[], &last, wait, then)
     }
 
     /// `Dbuf`: the buffer the guest lends for frame `frame`, or the guest's status, or ours.
     fn create_pixel_buffer(&mut self, frame: i64) -> Result<GuestBuffer, OsStatus> {
-        let reply = self.request(names::CREATE_PIXEL_BUFFER, BUFFER_REPLY_WAIT, |message| {
-            message.s64(names::FRAME, frame);
-        })?;
+        let reply = self.request_then(
+            names::CREATE_PIXEL_BUFFER,
+            BUFFER_REPLY_WAIT,
+            |message| {
+                message.s64(names::FRAME, frame);
+            },
+            Some(Box::new(free_late_buffer)),
+        )?;
         let mut surfaces = reply.surfaces.into_iter();
         let surface = surfaces.next();
         // A buffer has one surface; more go back.
@@ -865,6 +1119,8 @@ impl Worker {
     /// `Demt`: the frame's status and info flags, and the buffer it was decoded into; the guest's
     /// answer is waited for and not read.
     fn emit(&mut self, frame: i64, status: OsStatus, info: u32, buffer: Option<GuestUuid>) {
+        video_delay::at(Point::Answer).wait();
+        self.emitted.note(status, buffer);
         let sent = self.request(names::EMIT_DECODED_FRAME, EMIT_REPLY_WAIT, |message| {
             message.s64(names::FRAME, frame);
             message.s32(names::ERROR, status);
@@ -880,18 +1136,13 @@ impl Worker {
 
     /// `Dfub`: the buffer `uuid` was let go of unemitted.
     fn free_unused(&self, uuid: GuestUuid) {
-        let mut message = MessageWriter::new(
-            names::FREE_UNUSED_PIXEL_BUFFERS,
-            MessageFlags::NONE,
-            Some(self.shared.uuid),
-            0,
-        );
-        message.uuid_array(names::PIXEL_BUFFER_UUIDS, &[uuid]);
-        self.send(&message.finish());
+        self.send(&free_unused(self.shared.uuid, uuid));
     }
 
     /// `dcan`: whether the decoder goes on with another format description: the same codec,
-    /// NAL unit length and size, and a record it would start a session on; 0 with no decoder.
+    /// NAL unit length and size, and a record it would start a session on, by the refusals
+    /// [`Self::open`] makes (a record that reads, in a format the pictures land in, of a stream
+    /// the host decodes, [`undecoded`]); 0 with no decoder.
     fn can_accept(&self, message: &Message<'_>) -> Handled {
         let description = message.image_description(names::FORMAT_DESCRIPTION)?;
         let next = description
@@ -903,7 +1154,11 @@ impl Worker {
             (Some(_), Some(current), Some(next)) => {
                 next.codec == current.codec
                     && (next.width, next.height) == (current.width, current.height)
-                    && read_record(&next).is_ok_and(|r| r.length_size == self.length_size)
+                    && read_record(&next).is_ok_and(|r| {
+                        r.length_size == self.length_size
+                            && r.format.is_some()
+                            && undecoded(&*self.backend, &r).is_none()
+                    })
             }
             _ => false,
         };
@@ -1073,6 +1328,34 @@ fn tile_region(origin: (i32, i32), size: (i32, i32), at: (i32, i32)) -> Option<T
     let even = (region.source_x | region.source_y) & 1 == 0;
     let aligned = (region.x | region.y).is_multiple_of(TILE_PIXEL_ALIGNMENT);
     (even && aligned && region.width != 0 && region.height != 0).then_some(region)
+}
+
+/// `Dfub` of session `session`: the buffer `uuid` was let go of unemitted.
+fn free_unused(session: GuestUuid, uuid: GuestUuid) -> Vec<u8> {
+    let mut message = MessageWriter::new(
+        names::FREE_UNUSED_PIXEL_BUFFERS,
+        MessageFlags::NONE,
+        Some(session),
+        0,
+    );
+    message.uuid_array(names::PIXEL_BUFFER_UUIDS, &[uuid]);
+    message.finish()
+}
+
+/// What a `Dbuf` reply past its wait gets ([`Late`]): the buffer it lends, which no frame takes,
+/// named unused (`Dfub`), so the guest's VideoToolbox has it back; its surface goes back as the
+/// reply's other lends do.
+fn free_late_buffer(shared: &Shared, reply: &GuestReply) {
+    let Ok(message) = Message::parse(&reply.bytes) else {
+        return;
+    };
+    let lent = message.s32(names::ERROR).ok().flatten().unwrap_or(0) == status::NO_ERROR;
+    let Ok(Some(uuid)) = message.uuid(names::PIXEL_BUFFER_UUID) else {
+        return;
+    };
+    if lent && !shared.send(&free_unused(shared.uuid, uuid)) {
+        log::warn!("hardware video: a late buffer's Dfub was not sent");
+    }
 }
 
 /// What the host reads of a configuration record.

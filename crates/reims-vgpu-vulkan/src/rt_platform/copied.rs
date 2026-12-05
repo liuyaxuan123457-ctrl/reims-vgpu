@@ -24,6 +24,28 @@
 //!   shader-write or atomic usage bound to a shader's slot and a resource declared for writing
 //!   can; an index, indirect or tessellation factor buffer, a blit's source, another texture
 //!   bound to a shader's slot and a resource declared for reading alone cannot.
+//! - **By the bytes a blit reaches** ([`Used::buffer_ranges`]): a blit's copy between buffers, a
+//!   fill of a buffer, and a copy between a buffer and a texture whose rows and images of the
+//!   texture's format say where its bytes lie (`super::blit`'s `buffer_image_ranges`) each note
+//!   the byte ranges of the copy they read or write, of any buffer over it (the copy's own, a
+//!   heap's in it, one pinned in it), joined where they touch, at most [`MAX_RANGES`] apart a
+//!   copy and command buffer; a sync goes through each range's 4 KiB chunks alone ("Compared a
+//!   chunk at a time"). Every other use reaches every byte, and syncs the whole of the copy: a
+//!   buffer bound to a shader's slot or declared with `useResource:`, whose shader may reach any
+//!   byte through its address; an index, indirect or tessellation factor buffer, whose bytes the
+//!   GPU reads where the arguments say as the work runs; a texture or a heap over the copy, an
+//!   attachment, a visibility result buffer, whose bytes no range names; a synchronize of a
+//!   buffer, which writes all of it; a copy between a buffer and a texture of a combined depth
+//!   and stencil format with no option, which names neither aspect's bytes; a range apart from
+//!   [`MAX_RANGES`] others; and an escaped copy (below). A copy of pages whose GPU writes are
+//!   dropped is written whole at each commit that uses it whatever its uses reach ("Writes
+//!   dropped"), and one of unchanging pages whole again at each completion ("Unchanging pages").
+//! - **Named to a device copy** ([`modified`]): a Managed buffer over a copy, on a GPU with memory
+//!   of its own, has a device copy of rt's, which rt fills from the copy with the ranges
+//!   `didModifyRange:` named, at the next commit of any command buffer, one that uses no object
+//!   over the copy among them. So each range named is copied in as it is named, before rt hears
+//!   of it, and a command buffer committed after it reads the CPU's bytes, as Metal owes, on any
+//!   queue; a commit's own sync of the copy then takes only what its uses reach.
 //! - **And for every command buffer of its process once it escaped** ([`Used::escaped`]): a copy
 //!   under an object whose identity left the guest's Metal with no message naming it (core's
 //!   `EscapedCopies`: a buffer's `gpuAddress` read, written by an argument encoder, under a
@@ -76,6 +98,14 @@
 //!   later of two writes. A byte the guest writes between the merge's read of it and its store is
 //!   lost only where the GPU changed it too. A command buffer whose uses of a copy can only read
 //!   it neither merges it back nor puts back its bytes: its work wrote none of them.
+//! - **Not after a reset** ([`merging`]): a command buffer made before a begin or an end of its
+//!   device's reset (`RtDevice::reset_begins`, `reset_ends`; for a part, the command buffer it was
+//!   cut from) whose completion comes after it writes nothing of the GPU's back into the pages:
+//!   they are the rebooted guest's, as a GPU's reset stops its DMA into them. Each copy whose
+//!   write-back it leaves is counted ([`SKIPPED_AT_RESET_CODE`]), the process's first with a line.
+//!   The GPU's bytes stay in the copy, where no object of the rebooted guest's reaches them: the
+//!   device's reset drops every object over the guest's pages, and a block made after it is a
+//!   copy of its own. A copy of unchanging pages is still written again from them.
 //! - **Compared a chunk at a time** (`CHUNK`, 4 KiB): a chunk of one side is copied out with a raw
 //!   copy, as memory the guest writes at any time is read, and compared with the base's, and only
 //!   a chunk that differs is compared a word and then a byte at a time, and stored byte by byte
@@ -147,6 +177,11 @@ pub const IN_BYTES_CODE: &str = "rt-copied-in-bytes";
 /// The code whose count is the bytes the GPU changed in copies that completions wrote into their
 /// pages ([`merging`]).
 pub const BACK_BYTES_CODE: &str = "rt-copied-back-bytes";
+
+/// The code whose count is the copies whose GPU writes a completion did not write back into their
+/// pages, its command buffer made before a reset of the device that came before it ([`merging`];
+/// the module's docs, "Not after a reset").
+pub const SKIPPED_AT_RESET_CODE: &str = "rt-copied-merges-skipped-at-reset";
 
 /// The code whose count is the bytes of unchanging pages that completions wrote into their copies
 /// again, putting back the GPU's writes ([`merging`], the module's docs, "Unchanging pages").
@@ -505,29 +540,46 @@ impl Drop for Fresh {
     }
 }
 
-/// A copy a command buffer uses, with byte ranges relative to the start of its block.
+/// A copy a command buffer uses, and the bytes of it its uses can read and can write ([`Used`]),
+/// as ranges of the copy's bytes from its first, which is its block's.
 #[derive(Clone)]
 pub(super) struct CopyUse {
+    /// The copy.
     copied: Arc<Copied>,
+    /// The bytes its uses can read: a blit's sources' ranges, or every byte for any other use.
     reads: Ranges,
+    /// The bytes its uses can write: a blit's destinations' ranges, or every byte for any other
+    /// use that can write it; none where its uses can only read it.
     writes: Ranges,
 }
 
+/// The most byte ranges of a copy a command buffer's uses keep apart ([`Ranges`]): a range apart
+/// from that many takes every byte of the copy, so a sync goes through at most as many runs of
+/// chunks, plus one for the other side's.
 const MAX_RANGES: usize = 16;
 
+/// The bytes of a copy a command buffer's uses reach, for reading or for writing ([`CopyUse`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ranges {
+    /// These ranges of the copy's bytes, by start, no two overlapping or touching, at most
+    /// [`MAX_RANGES`] of them; none where no use reaches it so.
     Known(Vec<Range<usize>>),
+    /// Every byte of the copy: a use that names no range (the module's docs, "Synced for the
+    /// command buffers that use it"), or a range apart from [`MAX_RANGES`] others.
     All,
 }
 
 impl Ranges {
+    /// No bytes.
     const EMPTY: Self = Self::Known(Vec::new());
 
+    /// Whether it holds no byte.
     fn is_empty(&self) -> bool {
         matches!(self, Self::Known(ranges) if ranges.is_empty())
     }
 
+    /// Adds `bytes`, joined with each range it overlaps or touches; every byte, where it lies
+    /// apart from [`MAX_RANGES`] ranges already.
     fn add(&mut self, bytes: Range<usize>) {
         let Self::Known(ranges) = self else { return };
         let first = ranges.partition_point(|range| range.end < bytes.start);
@@ -599,6 +651,8 @@ impl Used {
         });
     }
 
+    /// Notes `note` of the command buffer's use of `copied`, its first or one more; a first that
+    /// reaches no byte is not kept.
     fn note(&self, copied: &Arc<Copied>, note: impl FnOnce(&mut CopyUse)) {
         let mut used = self.0.lock();
         match used.iter_mut().find(|u| Arc::ptr_eq(&u.copied, copied)) {
@@ -617,7 +671,12 @@ impl Used {
         }
     }
 
-    /// A blit reads or writes these buffer-relative byte ranges.
+    /// The command buffer's blit reads `ranges` of `buffer`'s bytes, or writes them where
+    /// `writes`: those ranges of its copy, where it lies over one, from the buffer's offset in
+    /// its block, the copy's first byte being the block's, whether the buffer is the copy's own,
+    /// a heap's in it or a pinned buffer in it. A Managed buffer's device copy, where rt keeps
+    /// one, takes the bytes named to it from the copy at the next commit of any command buffer,
+    /// which [`modified`] copied in as they were named.
     pub(super) fn buffer_ranges(
         &self,
         buffer: &RtBuffer,
@@ -627,17 +686,11 @@ impl Used {
         let Some(copied) = buffer.copied() else {
             return;
         };
-        // A Managed buffer with a separate GPU copy uploads any pending `didModifyRange:` ranges
-        // from its Shared backing at commit time, even if this blit touches a different page.
-        if buffer.copied_alias() || buffer.gpu_copy_apart() {
-            if ranges.into_iter().any(|bytes| !bytes.is_empty()) {
-                self.add(Some(copied), writes);
-            }
-            return;
-        }
         self.add_ranges(copied, writes, buffer.rt().offset(), ranges);
     }
 
+    /// The command buffer reads, or writes where `writes`, `ranges` of the bytes from `offset` of
+    /// `copied`, clamped to its length, each joined with those noted before (`Ranges::add`).
     fn add_ranges(
         &self,
         copied: &Arc<Copied>,
@@ -796,30 +849,71 @@ pub(super) fn copy_in(copies: &[CopyUse]) {
     synced(IN_BYTES_CODE, tally.written, &clock, began);
 }
 
+/// A Managed buffer at `offset` in `copied`'s block, of which rt keeps a device copy, named
+/// `bytes` of its own changed (`didModifyRange:`): the chunks of the pages they reach are copied in
+/// now ([`Copied::copy_in`]), before rt is told, as at a commit that reads them, and counted as a
+/// commit's copy in is, as no commit. rt copies the bytes named from the copy into its device copy
+/// at the next commit of any command buffer, which need not use the copy (the module's docs,
+/// "Named to a device copy").
+pub(super) fn modified(copied: &Copied, offset: u64, bytes: Range<u64>) {
+    let at = |byte: u64| {
+        offset
+            .saturating_add(byte)
+            .min(copied.len.to_u64())
+            .to_usize()
+    };
+    let bytes = at(bytes.start)..at(bytes.end);
+    if bytes.is_empty() {
+        return;
+    }
+    let mut named = Ranges::EMPTY;
+    named.add(bytes);
+    let clock = crate::os::OsClock::new();
+    let began = clock.now_mono();
+    let mut tally = Tally::default();
+    let copied_in = copied.copy_in(named.chunks(&Ranges::EMPTY, copied.len));
+    tally.note(copied, copied_in, (&clock, began));
+    tally.count(false);
+    synced(IN_BYTES_CODE, tally.written, &clock, began);
+}
+
 /// The completed handler, to run first of a command buffer's, that writes back into the pages
 /// of each of `copies`, those it uses, that a use of it can write the bytes the GPU changed in
 /// the copy, or writes the whole of one of unchanging pages again from them (the module's docs),
 /// and that holds every one of `copies` until it ran ("Released"); `None` where it uses none.
+/// Where `flights`, its device's, has seen a reset begin or end since `resets`, the count as the
+/// command buffer was made, it writes nothing back into the pages ("Not after a reset").
 pub(super) fn merging(
     copies: &[CopyUse],
+    flights: Arc<super::fault::Flights>,
+    resets: u64,
 ) -> Option<impl FnOnce(&rt::CommandBuffer) + Send + 'static> {
     let copies = copies.to_vec();
-    (!copies.is_empty()).then_some(move |_: &rt::CommandBuffer| merge_back(&copies))
+    (!copies.is_empty()).then_some(move |_: &rt::CommandBuffer| {
+        merge_back(&copies, flights.resets() != resets);
+    })
 }
 
 /// Writes back into the pages of each of `copies` that a use of it can write the bytes the GPU
 /// changed in the copy, and writes the whole of a copy of unchanging pages again from them, and
 /// counts them; of the others, a copy of read-only pages that may change among them, nothing.
-fn merge_back(copies: &[CopyUse]) {
+/// After a reset (`reset`), it leaves the first kind's pages as they are, counting each
+/// ([`SKIPPED_AT_RESET_CODE`]), the process's first with a line.
+fn merge_back(copies: &[CopyUse], reset: bool) {
     if !writes(copies) {
         return;
     }
     let clock = crate::os::OsClock::new();
     let began = clock.now_mono();
     let mut tally = Tally::default();
+    let mut skipped = 0_u64;
     for u in copies.iter().filter(|u| !u.writes.is_empty()) {
         let at = clock.now_mono();
         let bytes = match u.copied.kind {
+            Kind::Merges if reset => {
+                skipped += 1;
+                continue;
+            }
             Kind::Merges => u
                 .copied
                 .merge_back(u.writes.chunks(&Ranges::EMPTY, u.copied.len)),
@@ -830,7 +924,21 @@ fn merge_back(copies: &[CopyUse]) {
     }
     tally.count(false);
     synced(BACK_BYTES_CODE, tally.written, &clock, began);
+    if skipped > 0 {
+        crate::answer::count_kind_by(SKIPPED_AT_RESET_CODE, skipped);
+        if !SKIPPED_AT_RESET_SAID.swap(true, Ordering::Relaxed) {
+            log::info!(
+                target: super::TARGET,
+                "a command buffer made before the device's reset completed after it: the GPU's \
+                 writes to the guest's pages it copied are not written back, as the pages are \
+                 the rebooted guest's ({SKIPPED_AT_RESET_CODE}), counted from here"
+            );
+        }
+    }
 }
+
+/// Whether the process logged its first copy left unmerged after a reset ([`merge_back`]).
+static SKIPPED_AT_RESET_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Counts a sync's `written` bytes as `code`, and its time since `began` on `clock`.
 fn synced(code: &'static str, written: u64, clock: &crate::os::OsClock, began: MonoTime) {
@@ -1198,7 +1306,7 @@ mod tests {
             home.as_ptr().add(write - 1).write(0x66);
             copied.copy.as_ptr().add(outside + 1).write(0x77);
         }
-        merge_back(&uses);
+        merge_back(&uses, false);
         // SAFETY: same bounds as above.
         unsafe {
             assert_eq!(bytes(home.add(write - 1), 2), [0x66, 0x55]);
@@ -1208,19 +1316,17 @@ mod tests {
         Ok(())
     }
 
+    /// A sync of a 4 KiB blit's range goes through the chunks the range reaches alone: one where
+    /// it starts at a chunk, two where it straddles one, where a whole sync goes through all of
+    /// the copy's, in the copy in and in the merge back.
     #[test]
-    fn a_64_mib_copy_scans_only_the_chunks_of_a_4_kib_blit() -> Result<(), &'static str> {
-        let len = 64 * 1024 * 1024;
+    fn a_4_kib_blit_s_sync_goes_through_only_the_chunks_it_reaches() -> Result<(), &'static str> {
+        let len = 64 * CHUNK;
         let mut pages = chunks(len / CHUNK);
-        let mut memory = chunks(len / CHUNK);
         let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
-        let copy = NonNull::new(memory.as_mut_ptr().cast::<u8>()).ok_or("copy memory")?;
-        // SAFETY: both allocations are disjoint, aligned and outlive the copy.
-        let copied = Arc::new(
-            unsafe { Copied::new(home, len, Kind::Merges, (copy, len, None)) }.ok_or("copy")?,
-        );
-        let clock = crate::os::OsClock::new();
-        for (offset, expected) in [(len / 2, 1), (len / 2 + 4, 2)] {
+        // SAFETY: the pages outlive the copy.
+        let copied = Arc::new(unsafe { copy_of(home, len, Kind::Merges) }.ok_or("copy")?);
+        for (offset, reached) in [(len / 2, 1), (len / 2 + 4, 2)] {
             let used = Used::default();
             used.add_ranges(
                 &copied,
@@ -1229,22 +1335,11 @@ mod tests {
                 std::iter::once(0..CHUNK.to_u64()),
             );
             let uses = used.take();
-            for (label, ranges, want) in [
-                ("whole", &Ranges::All, 16_384),
-                ("local", &uses[0].writes, expected),
-            ] {
-                let began = clock.now_mono();
-                let (_, in_bytes) = copied.copy_in(ranges.chunks(&Ranges::EMPTY, len));
-                let incoming = clock.now_mono().saturating_duration_since(began);
-                let began = clock.now_mono();
-                let (_, back_bytes) = copied.merge_back(ranges.chunks(&Ranges::EMPTY, len));
-                let outgoing = clock.now_mono().saturating_duration_since(began);
-                let segments = (in_bytes / CHUNK.to_u64(), back_bytes / CHUNK.to_u64());
-                assert_eq!(segments, (want, want));
-                eprintln!(
-                    "64 MiB / 4 KiB, offset {offset}, {label}: copy_in {} chunks {incoming:?}, merge_back {} chunks {outgoing:?}",
-                    segments.0, segments.1
-                );
+            for (ranges, chunks) in [(&Ranges::All, len / CHUNK), (&uses[0].writes, reached)] {
+                let gone_through = |(_, bytes): (u64, u64)| bytes / CHUNK.to_u64();
+                let copy_in = gone_through(copied.copy_in(ranges.chunks(&Ranges::EMPTY, len)));
+                let back = gone_through(copied.merge_back(ranges.chunks(&Ranges::EMPTY, len)));
+                assert_eq!((copy_in, back), (chunks.to_u64(), chunks.to_u64()));
             }
         }
         Ok(())
@@ -1319,6 +1414,34 @@ mod tests {
             .map_or(0, |(_, n)| n)
     }
 
+    /// A completion that comes after a reset of the device begun or ended since its command
+    /// buffer was made writes nothing of the GPU's back into the pages, and counts the copy it
+    /// left; the GPU's bytes stay in the copy. A completion with no reset since merges back as
+    /// before ("Not after a reset")
+    #[test]
+    fn a_completion_after_a_reset_writes_nothing_back() -> Result<(), &'static str> {
+        let mut pages = chunks(1);
+        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
+        // SAFETY: the pages outlive the copy.
+        let copied = Arc::new(unsafe { copy_of(home, CHUNK, Kind::Merges) }.ok_or("copy")?);
+        let used = Used::default();
+        used.add(Some(&copied), true);
+        let uses = used.take();
+        copy_in(&uses);
+        // SAFETY: inside the copy.
+        unsafe { copied.copy.as_ptr().write_bytes(0x44, 8) };
+        let (skipped, back) = (counted(SKIPPED_AT_RESET_CODE), counted(BACK_BYTES_CODE));
+        merge_back(&uses, true);
+        assert_eq!(bytes(home, 8), [0; 8], "the GPU's bytes reached the pages");
+        assert_eq!(bytes(copied.copy, 8), [0x44; 8]);
+        assert_eq!(counted(SKIPPED_AT_RESET_CODE), skipped + 1);
+        assert_eq!(counted(BACK_BYTES_CODE), back);
+        merge_back(&uses, false);
+        assert_eq!(bytes(home, 8), [0x44; 8], "no merge with no reset since");
+        assert_eq!(counted(SKIPPED_AT_RESET_CODE), skipped + 1);
+        Ok(())
+    }
+
     /// A copy whose writes are dropped keeps no base and never writes its pages: each commit that
     /// uses it writes the whole of the pages into it, which puts back every byte the GPU changed,
     /// a byte both sides changed among them, and takes the CPU's; a completion leaves it as it is,
@@ -1352,7 +1475,7 @@ mod tests {
         used.add(Some(&copied), true);
         let uses = used.take();
         assert!(!writes(&uses), "nothing for its completion to sync");
-        merge_back(&uses);
+        merge_back(&uses, false);
         let mut gpu = vec![0x11; len];
         gpu[16..24].fill(0x44);
         gpu[far] = 0x55;
@@ -1427,7 +1550,7 @@ mod tests {
         assert_eq!(uses, [false, false, true], "each copy once");
         assert!(writes(&copies));
         assert!(used.take().is_empty(), "taken");
-        merge_back(&copies);
+        merge_back(&copies, false);
         assert_eq!(bytes(*read_home, 8), [0x11; 8], "a read copy's pages");
         assert_eq!(
             bytes(read.copy, 8),
@@ -1535,7 +1658,7 @@ mod tests {
             0,
             "never copied in"
         );
-        merge_back(&reads);
+        merge_back(&reads, false);
         let mut gpu = vec![0x11; len];
         gpu[CHUNK + 16..CHUNK + 24].fill(0x44);
         assert_eq!(
@@ -1546,7 +1669,7 @@ mod tests {
 
         let written = Used::default();
         written.add(Some(&copied), true);
-        merge_back(&written.take());
+        merge_back(&written.take(), false);
         let mut cpu = vec![0x11; len];
         cpu[5..8].fill(0x22);
         assert_eq!(

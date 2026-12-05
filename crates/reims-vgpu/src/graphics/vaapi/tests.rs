@@ -1,6 +1,7 @@
 use super::*;
 use crate::graphics::video_choice::tested_gpu::Arm;
 use reims_vgpu_video::vaapi::{Fourcc, ImportWrite, SurfaceCapabilities, TargetFormat};
+use reims_vgpu_video_conformance::marks::{Ended, Marks};
 
 /// A VLD config of `profile`, decoding `rt_formats`, up to `max` with surfaces from `min`.
 fn config(
@@ -186,9 +187,11 @@ fn a_profile_whose_config_decodes_none_of_its_formats_is_left_out() {
 
 /// An HEVC range extensions stream decodes where the driver's decoder of its chroma format and
 /// depth writes that decoder's surfaces of the stream's render targets at its size, as iHD's
-/// answers on an Iris Xe (Main 4:4:4's AYUV and XYUV, Main 12's P012 and P016, Main 4:2:2 10's
-/// YUY2 and Y210 of 4:2:2 and 4:2:2 10-bit render targets, Main 4:4:4 12's Y412, each up to
-/// 16384x16384; potluck job m3-max-77223), and is declined, naming why, everywhere else
+/// answers on an Iris Xe (Main 4:4:4's AYUV and XYUV, Main 12's P012 and P016 of 4:2:0 render
+/// targets at 8, 10 and 12 bits, Main 4:2:2 10's YUY2 and Y210 of 4:2:2 and 4:2:2 10-bit render
+/// targets, Main 4:4:4 12's Y412, each up to 16384x16384; potluck jobs m3-max-77223 and
+/// m3-max-78771): a 4:2:0 stream of 8 or 10 bits on Main 12's P012 there, its NV12 or P010 not
+/// listed. It is declined, naming why, everywhere else
 #[test]
 fn an_hevc_range_extensions_stream_decodes_on_its_profiles_decoder_of_its_surfaces_alone() {
     use reims_vgpu_video::paravirt::Codec as StreamCodec;
@@ -219,7 +222,7 @@ fn an_hevc_range_extensions_stream_decodes_on_its_profiles_decoder_of_its_surfac
         iris(
             Profile::HEVC_MAIN12,
             vec![Fourcc::P012, named(b"P016")],
-            0x0000_1000,
+            0x0000_1111,
         ),
         iris(
             Profile::HEVC_MAIN422_10,
@@ -232,6 +235,8 @@ fn an_hevc_range_extensions_stream_decodes_on_its_profiles_decoder_of_its_surfac
         stream(3, 8, 1920, 1080),
         stream(3, 8, 16384, 16),
         stream(1, 12, 1920, 1080),
+        stream(1, 10, 1920, 1080),
+        stream(1, 8, 1366, 766),
         stream(2, 8, 1920, 1080),
         stream(2, 10, 1920, 1080),
         stream(3, 12, 1920, 1080),
@@ -246,10 +251,6 @@ fn an_hevc_range_extensions_stream_decodes_on_its_profiles_decoder_of_its_surfac
         (
             stream(3, 10, 1920, 1080),
             "VA-API: the driver has no HEVCMain444_10 decoder",
-        ),
-        (
-            stream(1, 10, 1920, 1080),
-            "VA-API: the driver's HEVCMain12 decoder has no YUV420_10 render targets",
         ),
         (
             stream(3, 14, 1920, 1080),
@@ -279,6 +280,23 @@ fn an_hevc_range_extensions_stream_decodes_on_its_profiles_decoder_of_its_surfac
     assert_eq!(
         declines_range_extensions(&packed_alone, &stream(3, 8, 1920, 1080)).as_deref(),
         Some("VA-API's HEVCMain444 decoder writes [AYUV], not XYUV")
+    );
+    let p016_alone = [iris(
+        Profile::HEVC_MAIN12,
+        vec![named(b"P016")],
+        0x0000_1111,
+    )];
+    assert_eq!(
+        declines_range_extensions(&p016_alone, &stream(1, 10, 1920, 1080)).as_deref(),
+        Some(
+            "VA-API's HEVCMain12 decoder writes [P016], not P010; VA-API's HEVCMain12 decoder \
+             writes [P016], not P012"
+        )
+    );
+    let twelve_alone = [iris(Profile::HEVC_MAIN12, vec![Fourcc::P012], 0x0000_1000)];
+    assert_eq!(
+        declines_range_extensions(&twelve_alone, &stream(1, 8, 1920, 1080)),
+        None
     );
     let no_4_4_4 = [iris(Profile::HEVC_MAIN444, vec![Fourcc::XYUV], RT_YUV420)];
     assert_eq!(
@@ -630,6 +648,30 @@ fn an_in_place_layout_holds_the_crop_s_even_rows_and_columns() {
     assert!(in_place_layout(luma, chroma, 12).is_err());
 }
 
+/// A picture whose crop fills its planes lands in place with the coded rows the planes hold
+/// below the crop too ([`Place::coded`]): 1080p NV12 in a surface holding the coded 1088 rows
+/// (544 chroma) is laid out 1088 rows tall, which the video processing writes as far as the
+/// decoded picture holds them, as a Mac's decoder writes its coded picture into its surface;
+/// planes that hold no more rows than the crop's are laid out as without it: the crop's even
+/// width and height within the rows and columns they hold.
+#[test]
+fn a_coded_layout_holds_the_rows_the_planes_hold_below_the_crop() {
+    let luma = place(4096, 2048, 1920, 1920, 1080, 1088);
+    let chroma = place(4096 + 2048 * 1088, 2048, 1920, 960, 540, 544);
+    let layout = in_place_layout(luma.coded(), chroma.coded(), 8).unwrap();
+    assert_eq!((layout.width, layout.height), (1920, 1088));
+    assert_eq!(
+        (layout.planes[0].height, layout.planes[1].height),
+        (1088, 544)
+    );
+    let luma = place(0, 1536, 1284, 641, 361, 361);
+    let chroma = place(1536 * 361, 1536, 1284, 321, 181, 181);
+    let layout = in_place_layout(luma.coded(), chroma.coded(), 10).unwrap();
+    assert_eq!((layout.width, layout.height), (642, 361));
+    let crop = in_place_layout(luma, chroma, 10).unwrap();
+    assert_eq!((crop.width, crop.height), (layout.width, layout.height));
+}
+
 /// References are kept apart (the rt platform's rules): a reference picture is given no cache to
 /// be decoded into, and a picture no later one predicts from is. A session counts each picture by
 /// its role, and the references it kept apart, in the line it logs at its end, and logs none where
@@ -702,7 +744,8 @@ fn caches_are_dma_bufs_where_either_of_the_drivers_checks_passed() {
 /// GPU (`fill`); and it writes into the device's caches where the driver's check of decodes into
 /// targets passed a codec, or its import check a format: rt's exported blocks, as dma-bufs, take
 /// the pictures no later one predicts from, decoded there, or the pictures the driver's video
-/// processing writes there. The VA-API hosts' drivers encode.
+/// processing writes there. A driver that lists no encode entrypoint for H.264 or HEVC, one that
+/// decodes alone, is answered no encoder, which it says on stderr.
 /// The rt device must be of a GPU the arm runs on (`video_choice::tested_gpu::check_rt`).
 #[test]
 #[ignore = "needs a VA-API GPU: run on the VA-API host"]
@@ -716,26 +759,35 @@ fn the_rt_platforms_va_api_arm_answers_the_drivers_decoders_and_encoders() {
         assert!(video.guest_decodes());
         assert!(video.lands_in_device_caches());
         let gpu = device.host_gpu();
-        let node = reims_vgpu_vulkan::host_gpus::render_node_at(gpu.render, gpu.pci);
-        let display = Display::open(
-            node.expect("a render node"),
-            crate::video::runtime::PlatformRuntime::of(&platform),
-        )
-        .expect("a VA display");
+        let node = reims_vgpu_vulkan::host_gpus::render_node_at(gpu.render, gpu.pci)
+            .expect("a render node");
+        let display = Display::open(&node, crate::video::runtime::PlatformRuntime::of(&platform))
+            .expect("a VA display");
         let capabilities = display.capabilities().expect("the driver's capabilities");
         let supports = encoder_support(&display);
-        assert!(!supports.is_empty(), "the VA-API host's driver encodes");
+        let encodes = !supports.is_empty();
+        if !encodes {
+            eprintln!(
+                "{}: the driver lists no encode entrypoint for H.264 or HEVC: no encoder is \
+                 answered",
+                node.display()
+            );
+        }
         let mut answered = caps_of(&capabilities);
         answered.extend(encode::encode_caps_of(&supports, &capabilities));
         let caps = video.caps();
         assert_eq!(caps, answered);
         assert!(
-            caps.iter().any(|c| c.direction == RGFX_VIDEO_DECODE)
-                && caps.iter().any(|c| c.direction == RGFX_VIDEO_ENCODE),
+            caps.iter().any(|c| c.direction == RGFX_VIDEO_DECODE),
+            "{caps:?}"
+        );
+        assert_eq!(
+            caps.iter().any(|c| c.direction == RGFX_VIDEO_ENCODE),
+            encodes,
             "{caps:?}"
         );
         let encoders = video.guest_encoders();
-        assert!(!encoders.is_empty());
+        assert_eq!(!encoders.is_empty(), encodes);
         assert_eq!(encoders, encode::guest_encoders(&supports));
         let checks = TargetChecks::of(&display, None);
         let passed = [
@@ -762,9 +814,11 @@ fn the_rt_platforms_va_api_arm_answers_the_drivers_decoders_and_encoders() {
 /// buffer the platform made as a dma-buf device cache
 /// (`new_dma_buf_buffer_of_length_padding_unobserved`), through the cache's memory as the arm
 /// hands it ([`CacheBytes`], [`in_place_layout`]), as a picture lands in its output's cache where
-/// the driver's check refused to decode it there, is the CPU's copy of the same picture, read back by a blit once the platform was told what the
-/// driver wrote (`Buffer::external_write_done`): each plane's rows of the crop byte for byte, and
-/// every byte before the planes, past each row's even width and past the planes' even rows as the
+/// the driver's check refused to decode it there, is the CPU's copy of the same picture, read back
+/// by a blit once the platform was told what the driver wrote (`Buffer::external_write_done`):
+/// each plane's rows of the crop byte for byte, and the coded rows below them that the plane
+/// holds, its rows rounded up to 16 ([`Place::coded`], `ReadBack::copy_coded_into`), and every
+/// byte before the planes, past each row's even width and past the rows the picture holds as the
 /// runtime's fill left it. The first [`PICTURES`] pictures of each H.264 and HEVC stream in
 /// `RVG_VA_STREAMS`'s directories, 8 and 10 bits; the planes' rows a multiple of 256 bytes, each
 /// plane on 256 bytes of the cache's memory and the chroma plane past a gap, as the device lays a
@@ -801,9 +855,10 @@ fn a_picture_written_into_a_dma_buf_cache_by_video_processing_is_the_cpus_copy()
             let blit = (cb.blit_encoder(OnFault::Return))
                 .expect("no raise")
                 .expect("a blit encoder");
-            blit.encode(OnFault::Return, cmd).expect(what);
+            blit.encode(OnFault::Return, cmd).expect(what).go_on();
             blit.encode(OnFault::Return, BlitCmd::EndEncoding)
-                .expect("its end");
+                .expect("its end")
+                .go_on();
             cb.commit(OnFault::Return).expect("the commit");
             cb.wait_until_completed(OnFault::Return).expect("the wait");
             assert_eq!(cb.status(), CommandBufferStatus::COMPLETED, "{what}");
@@ -815,9 +870,10 @@ fn a_picture_written_into_a_dma_buf_cache_by_video_processing_is_the_cpus_copy()
             let (even_w, even_h) = (width.next_multiple_of(2), height.next_multiple_of(2));
             let (luma_bytes, chroma_bytes) = (width * sample, width.div_ceil(2) * 2 * sample);
             let pitch = (even_w * sample).next_multiple_of(TARGET_ALIGNMENT);
-            let chroma_rows = height.div_ceil(2);
-            let (luma_at, chroma_at) = (0, (pitch * even_h).next_multiple_of(PAGE));
-            let len = (chroma_at + pitch * even_h / 2).next_multiple_of(PAGE);
+            // The rows the planes hold, the coded rows below the crop among them.
+            let held = height.next_multiple_of(16);
+            let (luma_at, chroma_at) = (0, (pitch * held).next_multiple_of(PAGE));
+            let len = (chroma_at + pitch * held / 2).next_multiple_of(PAGE);
             let cache = (device.new_dma_buf_buffer_of_length_padding_unobserved(
                 OnFault::Return,
                 len,
@@ -849,17 +905,25 @@ fn a_picture_written_into_a_dma_buf_cache_by_video_processing_is_the_cpus_copy()
                 }),
                 identity: life.identity(),
             };
-            let place = |offset: u64, row_bytes: u64, w: u64, h: u64| Place {
-                offset,
-                bytes_per_row: pitch,
-                row_bytes,
-                width: w,
-                height: h,
-                rows_held: h.next_multiple_of(2),
+            let place = |offset: u64, row_bytes: u64, w: u64, (h, rows_held): (u64, u64)| {
+                Place {
+                    offset,
+                    bytes_per_row: pitch,
+                    row_bytes,
+                    width: w,
+                    height: h,
+                    rows_held,
+                }
+                .coded()
             };
             let layout = in_place_layout(
-                place(luma_at, even_w * sample, width, height),
-                place(chroma_at, even_w * sample, width.div_ceil(2), even_h / 2),
+                place(luma_at, even_w * sample, width, (height, held)),
+                place(
+                    chroma_at,
+                    even_w * sample,
+                    width.div_ceil(2),
+                    (even_h / 2, held / 2),
+                ),
                 frame.bit_depth(),
             )
             .expect("a layout");
@@ -888,9 +952,9 @@ fn a_picture_written_into_a_dma_buf_cache_by_video_processing_is_the_cpus_copy()
             let mut cpu = vec![UNTOUCHED; usize_of(len)];
             let (y, uv) = cpu.split_at_mut(usize_of(chroma_at));
             (frame.read_back().expect("the read back"))
-                .copy_into(
-                    plane_rows(&mut y[usize_of(luma_at)..], pitch, height, luma_bytes),
-                    plane_rows(uv, pitch, chroma_rows, chroma_bytes),
+                .copy_coded_into(
+                    plane_rows(&mut y[usize_of(luma_at)..], pitch, held, luma_bytes),
+                    plane_rows(uv, pitch, held / 2, chroma_bytes),
                 )
                 .expect("the CPU's copy");
             // SAFETY: the read-back buffer's `len` bytes, which the blit finished writing
@@ -898,27 +962,16 @@ fn a_picture_written_into_a_dma_buf_cache_by_video_processing_is_the_cpus_copy()
             let gpu = unsafe {
                 std::slice::from_raw_parts(back.contents().as_ptr::<u8>(), usize_of(len))
             };
-            // The bytes the run may write past the crop: each row's samples to the even
-            // width, and the even height's last row.
-            let (luma_even, chroma_even) = (even_w * sample, even_w * sample);
+            // The bytes the run may write past the CPU's copy: each luma row's samples past the
+            // crop's to the even width (a chroma row's crop is its even width already), in the
+            // rows both write, which the coded picture and the rows held bound alike.
+            let luma_even = even_w * sample;
             let past_crop = |i: u64| {
-                let in_plane = |at: u64, rows: u64, even_rows: u64, crop: u64, even: u64| {
-                    let Some(from) = i.checked_sub(at) else {
-                        return false;
-                    };
-                    let (row, column) = (from / pitch, from % pitch);
-                    row < even_rows
-                        && ((row < rows && column >= crop && column < even)
-                            || (row >= rows && column < even))
+                let Some(from) = i.checked_sub(luma_at).filter(|_| i < chroma_at) else {
+                    return false;
                 };
-                in_plane(luma_at, height, even_h, luma_bytes, luma_even)
-                    || in_plane(
-                        chroma_at,
-                        chroma_rows,
-                        even_h / 2,
-                        chroma_bytes,
-                        chroma_even,
-                    )
+                let (row, column) = (from / pitch, from % pitch);
+                row < held && column >= luma_bytes && column < luma_even
             };
             let first = (0..gpu.len()).find(|&i| gpu[i] != cpu[i] && !past_crop(i.to_u64()));
             if let Some(first) = first {
@@ -976,8 +1029,9 @@ fn a_picture_written_into_a_dma_buf_caches_surface_by_video_processing_is_the_cp
     /// `MTLPixelFormatR8Unorm` and `RG8Unorm`, then `R16Unorm` and `RG16Unorm`: the plane images'
     /// formats, by the bytes of a sample.
     const FORMATS: [[u64; 2]; 2] = [[10, 30], [20, 60]];
-    /// `ShaderRead | RenderTarget | PixelFormatView`.
-    const USAGE: u64 = 0x1 | 0x4 | 0x10;
+    /// `ShaderRead | ShaderWrite | RenderTarget | PixelFormatView`: the planes' usage the device
+    /// asks.
+    const USAGE: u64 = 0x1 | 0x2 | 0x4 | 0x10;
     /// The coded rows each plane holds: its rows rounded up to these, luma's and chroma's.
     const CODED_ROWS: [u64; 2] = [64, 32];
     let streams = va_streams();
@@ -999,9 +1053,10 @@ fn a_picture_written_into_a_dma_buf_caches_surface_by_video_processing_is_the_cp
             let blit = (cb.blit_encoder(OnFault::Return))
                 .expect("no raise")
                 .expect("a blit encoder");
-            blit.encode(OnFault::Return, cmd).expect(what);
+            blit.encode(OnFault::Return, cmd).expect(what).go_on();
             blit.encode(OnFault::Return, BlitCmd::EndEncoding)
-                .expect("its end");
+                .expect("its end")
+                .go_on();
             cb.commit(OnFault::Return).expect("the commit");
             cb.wait_until_completed(OnFault::Return).expect("the wait");
             assert_eq!(cb.status(), CommandBufferStatus::COMPLETED, "{what}");
@@ -1158,12 +1213,32 @@ pub(super) fn va_streams() -> Vec<std::path::PathBuf> {
     streams
 }
 
+/// What the conformance suite's scripts say of the streams in `RVG_VA_STREAMS`'s directories,
+/// beside them ([`Marks`]): the streams the decoder refuses, and the range extensions' streams.
+pub(super) fn va_marks() -> Marks {
+    let dirs = std::env::var("RVG_VA_STREAMS").expect("RVG_VA_STREAMS: the streams' directories");
+    Marks::read(dirs.split(':')).expect("the suite's lists")
+}
+
+/// The SPS of the HEVC Annex B stream `file`: its first.
+fn first_hevc_sps(file: &[u8]) -> reims_vgpu_video::codec::hevc::sps::Sps {
+    use reims_vgpu_video::codec::{encode::nal::split_annex_b, hevc::sps::Sps};
+    let sps = split_annex_b(file)
+        .into_iter()
+        .find(|unit| unit.first().is_some_and(|b| b >> 1 == 33));
+    Sps::parse(sps.expect("an SPS")).expect("its SPS")
+}
+
 /// Decodes each of `streams` on `display`, in decode order, and hands each frame to `each` with
 /// its stream and its access unit's id, until `each` answered `true` (written) for `most` of the
-/// stream's frames or the stream ends. With `four_four_four`, an HEVC decoder decodes the range
-/// extensions' streams too (`HevcDecoder::lands_range_extensions`), 4:4:4 among them. A stream the
-/// decoder refuses is left at its refusal,
-/// which is answered.
+/// stream's frames or the stream ends. Each stream's decode is held to what the suite's lists say
+/// of it ([`va_marks`], [`Marks::judge`]): a stream they name as refused is refused as they say,
+/// after the pictures they say, and answered; any other refusal, and a named stream decoded past
+/// its refusal, fails the test. A leading picture the HEVC decoder skips is no refusal. The range
+/// extensions' streams, which the lists name, are left out, and answered, unless
+/// `four_four_four`: an HEVC decoder then lands them (`HevcDecoder::lands_range_extensions`), and
+/// one is refused, naming its profile, where the arm's own check finds the driver decodes none of
+/// its pictures (`declines_range_extensions`), and must decode where it finds it does.
 pub(super) fn each_picture(
     display: &Display,
     streams: &[std::path::PathBuf],
@@ -1172,9 +1247,19 @@ pub(super) fn each_picture(
     each: &mut dyn FnMut(&std::path::Path, u64, &Frame) -> bool,
 ) -> Vec<String> {
     use reims_vgpu_video::codec::{h264, hevc};
+    use reims_vgpu_video::paravirt::Codec as StreamCodec;
 
-    let mut refused = Vec::new();
+    let marks = va_marks();
+    let mut answered = Vec::new();
     for stream in streams {
+        let name = (stream.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let range_extensions = marks.is_range_extensions(&name);
+        if range_extensions && !four_four_four {
+            answered.push(format!("{name}: left out: a range extensions stream"));
+            continue;
+        }
         let file = std::fs::read(stream).expect("a stream");
         let (units, mut decoder) = if stream.to_string_lossy().ends_with(".265") {
             let mut decoder = HevcDecoder::new_annex_b(display);
@@ -1186,7 +1271,7 @@ pub(super) fn each_picture(
             let decoder = H264Decoder::new_annex_b(display);
             (h264::nal::access_units(&file), Codec::H264(decoder))
         };
-        let mut written = 0;
+        let (mut written, mut decoded, mut stopped, mut refusal) = (0, 0, false, None);
         'units: for (id, unit) in units.iter().enumerate() {
             let id = u64::try_from(id).expect("an id");
             let frames = match &mut decoder {
@@ -1201,21 +1286,77 @@ pub(super) fn each_picture(
                     hevc::Error::SkippedLeadingPicture,
                 )) => continue,
                 Err(error) => {
-                    refused.push(format!("{}: {error}", stream.display()));
+                    refusal = Some(error.to_string());
                     break;
                 }
             };
+            decoded += frames.len();
             for frame in &frames {
                 if each(stream, id, frame) {
                     written += 1;
                     if written == most {
+                        stopped = true;
                         break 'units;
                     }
                 }
             }
         }
+        if range_extensions {
+            // The arm's own check of the stream's profile, render targets, surfaces and size.
+            let sps = first_hevc_sps(&file);
+            let configs = display
+                .capabilities()
+                .expect("the driver's answers")
+                .configs;
+            let declined = declines_range_extensions(
+                &configs,
+                &Stream {
+                    codec: StreamCodec::Hevc,
+                    profile: sps.profile_tier_level.general_profile_idc,
+                    chroma_format_idc: sps.chroma_format_idc,
+                    luma_bits: sps.bit_depth_luma_minus8 + 8,
+                    chroma_bits: sps.bit_depth_chroma_minus8 + 8,
+                    width: sps.pic_width_in_luma_samples,
+                    height: sps.pic_height_in_luma_samples,
+                    range_extensions: true,
+                },
+            );
+            let bits = sps.bit_depth_luma_minus8 + 8;
+            let profiles = range_extensions_decoders(sps.chroma_format_idc, bits);
+            let names_its_profile = |error: &str| {
+                (profiles.iter()).any(|(profile, _, _)| {
+                    let name = profile.name().unwrap_or("HEVC");
+                    error.contains(&format!("the driver cannot: {name}: "))
+                })
+            };
+            match (&declined, &refusal) {
+                (Some(why), Some(error)) if decoded == 0 && names_its_profile(error) => {
+                    answered.push(format!("{name}: refused: {error} (the arm: {why})"));
+                }
+                (None, None) => {}
+                (Some(why), _) => panic!(
+                    "{name}: {decoded} pictures, refused: {refusal:?}, where the arm's check \
+                     finds the driver decodes none of its pictures: {why}"
+                ),
+                (None, Some(error)) => panic!(
+                    "{name}: refused after {decoded} pictures, where the arm's check finds the \
+                     driver decodes its pictures: {error}"
+                ),
+            }
+            continue;
+        }
+        let ended = match (&refusal, stopped) {
+            (Some(error), _) => Ended::Refused(error),
+            (None, true) => Ended::Stopped,
+            (None, false) => Ended::Whole,
+        };
+        match marks.judge(&name, decoded, ended) {
+            Ok(Some(line)) => answered.push(line),
+            Ok(None) => {}
+            Err(why) => panic!("{why}"),
+        }
     }
-    refused
+    answered
 }
 
 /// What the GPU's copies leave as it was: every byte past the planes' rows (`gpu_copy`'s tests

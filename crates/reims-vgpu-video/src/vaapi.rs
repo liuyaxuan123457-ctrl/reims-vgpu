@@ -8,13 +8,16 @@
 
 mod va;
 
+#[cfg(windows)]
+pub use va::DecoderCache;
+
 pub use va::{AV1_PROFILE0, Av1Decoder, av1_decodes_ten_bit, av1_limits};
 
 pub use va::{
     Capabilities, ConfigCapabilities, Display, Entrypoint, Error, ExportedPlane, Fourcc, Frame,
     FrameHold, GuestWrites, H264_MAX_MACROBLOCKS, H264Decoder, HevcDecoder, ImportWrite,
     ImportWrites, LoadError, PackedTarget, PlaneRows, Profile, ReadBack, ReadbackTimes,
-    ReadbackWay, SurfaceCapabilities, SurfaceExport, proc_filter_name, range_extensions_decoder,
+    ReadbackWay, SurfaceCapabilities, SurfaceExport, proc_filter_name, range_extensions_decoders,
     read_back_by, rt_format_names,
 };
 
@@ -30,7 +33,7 @@ pub use va::SharedTexture;
 /// On Windows, a picture's planes drawn from its shared texture into two textures of one plane
 /// each, which another device imports (`PlaneDraw::draw`).
 #[cfg(windows)]
-pub use va::{PlaneDraw, PlaneTargets};
+pub use va::{DrawError, PlaneDraw, PlaneTargets, Waited, WaitedOn};
 
 pub use va::{Vp9Decoder, vp9_decoder};
 
@@ -49,5 +52,5 @@ pub(crate) use va::gated;
 
 pub use va::{
     EncoderCapabilities, EncoderSupport, Feature, HevcBlockSizes, HevcFeatures, InputLayout,
-    InputSurface, UploadMethod, VideoEncoder, encoder_support,
+    InputSurface, QualityLevel, UploadMethod, VideoEncoder, encoder_support,
 };

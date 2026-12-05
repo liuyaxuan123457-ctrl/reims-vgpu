@@ -40,7 +40,12 @@
 #      reims-ctl does (__record-install): reims-util at the commit it names
 #      (crates/reims-ctl/src/reims_util.rs), replacing one from another commit
 #      and leaving one at that commit as it is, and Ambrosia's release
-#      (crates/reims-ctl/src/ambrosia.rs).
+#      (crates/reims-ctl/src/ambrosia.rs);
+#   6. on Linux, writes reims-vgpu.desktop into ~/.local/share/applications
+#      (XDG_DATA_HOME's applications), a hidden app entry for the VMs'
+#      windows, whose app ID it names, so GNOME keeps the answer to its
+#      question whether a window may take the shell's shortcuts; an entry
+#      there an install did not write is left as it is.
 #
 # --yes       install what is missing without asking (rustup with -y too)
 # --update    pull this checkout first (fast-forward only), putting back the
@@ -110,48 +115,58 @@ ask() {
 }
 
 OS="$(uname -s)" ARCH="$(uname -m)"
-# QEMU_BINARIES: the QEMU binaries this host's VMs run on, x86-64 VMs on
-# qemu-system-x86_64 and arm64 VMs on qemu-system-aarch64, with QEMU_BINARY the
-# first. gnutls, where arm64 VMs run, gives QEMU its ciphers: without a crypto
-# library QEMU has no AES, which vmapple's AES engine needs (a macOS guest uses
-# it as it mounts its root volume), and refuses to start an arm64 VM. It is
-# enabled by name, so that configure stops where it is missing, as are libusb
-# (usb-host, USB passthrough) and SPICE (-spice, a display a SPICE client
-# connects to): configure leaves out an optional feature whose library it does
-# not find, saying nothing.
+# QEMU_TARGETS: QEMU's targets for this host's VMs, x86_64-softmmu for x86-64
+# VMs and aarch64-softmmu for arm64 VMs, each built into a binary of its own,
+# QEMU_BINARIES (qemu-system-x86_64 and qemu-system-aarch64, .exe on Windows),
+# with QEMU_BINARY the first. A target is one entry here, so a host can build
+# one without the other. gnutls, where arm64 VMs run, gives QEMU its ciphers:
+# without a crypto library QEMU has no AES, which vmapple's AES engine needs (a
+# macOS guest uses it as it mounts its root volume), and refuses to start an
+# arm64 VM. It is enabled by name, so that configure stops where it is
+# missing, as are libusb (usb-host, USB passthrough) and SPICE (-spice, a
+# display a SPICE client connects to): configure leaves out an optional
+# feature whose library it does not find, saying nothing.
 case "$OS/$ARCH" in
   Linux/x86_64)
     PLATFORM=linux-x86_64
-    QEMU_CONFIGURE=(--target-list=x86_64-softmmu,aarch64-softmmu --enable-kvm --disable-sdl --enable-gtk
+    QEMU_TARGETS=(x86_64-softmmu aarch64-softmmu)
+    QEMU_CONFIGURE=(--enable-kvm --disable-sdl --enable-gtk
       --enable-slirp --enable-libusb --enable-spice --enable-gnutls)
-    QEMU_BINARIES=(qemu-system-x86_64 qemu-system-aarch64)
     ;;
   MINGW*/x86_64 | MSYS*/x86_64)
     [[ ${MSYSTEM:-} == CLANG64 ]] || die "on Windows, run this in MSYS2's CLANG64 shell (\"MSYS2 CLANG64\" in the Start menu), whose clang builds the library and QEMU; this is its ${MSYSTEM:-MSYS} shell"
     PLATFORM=windows-x86_64
-    # WHPX, the Windows Hypervisor Platform, in place of KVM; the binaries in
-    # the prefix's bin, as reims-ctl runs them (qemu/current/bin); and no
-    # guest agent, which reims-ctl does not use and whose Windows build needs
-    # windmc, which none of the packages below provides.
-    QEMU_CONFIGURE=(--target-list=x86_64-softmmu --enable-whpx --disable-sdl --enable-gtk --enable-slirp
-      --enable-libusb --disable-guest-agent --bindir=bin)
-    QEMU_BINARIES=(qemu-system-x86_64.exe)
+    # x86-64 VMs on WHPX, the Windows Hypervisor Platform, in place of KVM, and
+    # arm64 VMs under TCG, QEMU's emulation, as on x86-64 Linux; usbredir for
+    # QEMU's usb-redir device, which connects a guest USB port to a usbredir
+    # chardev, and which reims-ctl attaches no VM's device through yet; the
+    # binaries in the prefix's bin, as reims-ctl runs them (qemu/current/bin);
+    # and no guest agent, which reims-ctl does not use and whose Windows build
+    # needs windmc, which none of the packages below provides.
+    QEMU_TARGETS=(x86_64-softmmu aarch64-softmmu)
+    QEMU_CONFIGURE=(--enable-whpx --disable-sdl --enable-gtk --enable-slirp
+      --enable-libusb --enable-usb-redir --enable-gnutls --disable-guest-agent --bindir=bin)
     ;;
   Darwin/arm64)
     PLATFORM=macos-arm64
     # HVF, and no window of QEMU's own: the display's window is the library's.
-    QEMU_CONFIGURE=(--target-list=aarch64-softmmu --enable-hvf --disable-sdl --disable-gtk --enable-slirp
+    QEMU_TARGETS=(aarch64-softmmu)
+    QEMU_CONFIGURE=(--enable-hvf --disable-sdl --disable-gtk --enable-slirp
       --enable-gnutls)
-    QEMU_BINARIES=(qemu-system-aarch64)
     ;;
   Linux/aarch64)
     PLATFORM=linux-arm64
-    QEMU_CONFIGURE=(--target-list=aarch64-softmmu --enable-kvm --disable-sdl --disable-gtk --enable-slirp
+    QEMU_TARGETS=(aarch64-softmmu)
+    QEMU_CONFIGURE=(--enable-kvm --disable-sdl --disable-gtk --enable-slirp
       --enable-libusb --enable-gnutls)
-    QEMU_BINARIES=(qemu-system-aarch64)
     ;;
-  *) die "reims-ctl runs x86-64 VMs on Linux and Windows x86-64 hosts, and arm64 VMs on arm64 Macs, arm64 Linux and Linux on x86-64; this is $OS on $ARCH" ;;
+  *) die "reims-ctl runs x86-64 VMs on Linux and Windows x86-64 hosts, and arm64 VMs on arm64 Macs, arm64 Linux, and Linux and Windows on x86-64; this is $OS on $ARCH" ;;
 esac
+EXE=""
+[[ $PLATFORM != windows-* ]] || EXE=.exe
+QEMU_BINARIES=()
+for t in "${QEMU_TARGETS[@]}"; do QEMU_BINARIES+=("qemu-system-${t%-softmmu}$EXE"); done
+QEMU_CONFIGURE=(--target-list="$(IFS=,; echo "${QEMU_TARGETS[*]}")" "${QEMU_CONFIGURE[@]}")
 QEMU_BINARY=${QEMU_BINARIES[0]}
 # WINDOWS: in MSYS2 on Windows, whose own HOME is not the user's profile, where
 # reims-ctl keeps its files (%USERPROFILE%, as rustup and cargo do).
@@ -389,10 +404,12 @@ dnf_pkgs=(gcc gcc-c++ make git curl ca-certificates pkgconf-pkg-config python3 n
 # Windows: MSYS2's own git and curl, make (the cmake crate, building SDL3, looks
 # for it to choose CMake's generator, and stops without it), and CLANG64's clang
 # and lld, which build the library (x86_64-pc-windows-gnullvm) and QEMU, QEMU's
-# build tools and the libraries it links; and libva and Mesa, whose VA-API driver
-# on Direct3D 12 (vaon12) decodes the reims-graphics device's video.
+# build tools and the libraries it links (usbredir for its usb-redir device, which
+# reims-ctl attaches nothing through yet; gnutls and dtc for the arm64 VMs'
+# target); and libva and Mesa, whose VA-API driver on Direct3D 12 (vaon12)
+# decodes the reims-graphics device's video.
 msys2_pkgs=(git curl diffutils make
-  mingw-w64-clang-x86_64-{clang,lld,pkgconf,meson,ninja,cmake,python,glib2,pixman,libslirp,gtk3,libusb,zstd,libva,mesa})
+  mingw-w64-clang-x86_64-{clang,lld,pkgconf,meson,ninja,cmake,python,glib2,pixman,libslirp,gtk3,libusb,usbredir,gnutls,dtc,zstd,libva,mesa})
 case "$OS $distro_id $distro_like " in
   Darwin*) ;;
   MINGW* | MSYS*)
@@ -650,7 +667,14 @@ qemu_executables() {
     lsof -nP -a -c qemu -d txt -Fn 2>/dev/null | sed -n 's/^n//p' || true
     return 0
   fi
-  readlink /proc/[0-9]*/exe 2>/dev/null || true
+  # One readlink a process: uutils' readlink, Ubuntu 26.04's, stops at the
+  # first operand it cannot read, /proc/1/exe for a user, and so named no
+  # running QEMU (the prune test on GitHub's ubuntu-26.04 runner, 2026-12-03);
+  # GNU's goes on to the next.
+  local exe
+  for exe in /proc/[0-9]*/exe; do
+    readlink "$exe" 2>/dev/null || true
+  done
 }
 
 # prune_qemu DIR: removes the QEMU builds in DIR but the three newest and those
@@ -787,7 +811,7 @@ if [[ $SKIP_QEMU == 0 ]]; then
     # device's video starts (so ldd lists none of them): libva looks for the
     # driver beside itself.
     {
-      for exe in "$QEMU_BINARY" qemu-img.exe "$HELPER"; do
+      for exe in "${QEMU_BINARIES[@]}" qemu-img.exe "$HELPER"; do
         ldd "$STAGE$PREFIX/bin/$exe" | awk '$3 ~ "^/clang64/" { print $3 }'
       done
       for dll in libva libva_win32 vaon12_drv_video; do
@@ -795,6 +819,10 @@ if [[ $SKIP_QEMU == 0 ]]; then
         ldd "/clang64/bin/$dll.dll" | awk '$3 ~ "^/clang64/" { print $3 }'
       done
     } | sort -u | while read -r dll; do cp "$dll" "$STAGE$PREFIX/bin/"; done
+    # Run with the DLLs in the staged install, as QEMU starts outside MSYS2.
+    if ! PATH= "$STAGE$PREFIX/bin/$QEMU_BINARY" -device help | grep -F '"usb-redir"' >/dev/null; then
+      die "the staged Windows QEMU cannot load its usb-redir device"
+    fi
   else
     DESTDIR="$STAGE" ninja -C "$BUILD" install >/dev/null
     cp "$DIST/bin/$HELPER" "$STAGE$PREFIX/bin/"
@@ -891,14 +919,24 @@ fi
 }
 [[ -z $OLD_BIN ]] || put_back "$BIN" "$OLD_BIN"
 [[ -x "$BIN" ]] || die "cargo install left no $(shown "$BIN")"
-# reims-restore beside it, where arm64 VMs run (every host but Windows): an arm64 VM's first boot
+# reims-restore beside it, where arm64 VMs run: an arm64 VM's first boot
 # makes macOS's Data volume and resets the VM, and its finish-eacs makes the VM start again, as
-# reims-ctl create says.
-if [[ $WINDOWS == 0 ]]; then
-  say "Installing reims-restore (cargo install)"
-  (cd "$ROOT" && CARGO_TARGET_DIR="$CACHE/ctl-target" cargo install --locked --force --quiet --path crates/reims-restore)
-  [[ -x "$(dirname "$BIN")/reims-restore" ]] || die "cargo install left no $(dirname "$BIN")/reims-restore"
+# reims-ctl create says. A step of its own, as QEMU's aarch64-softmmu target is one entry of
+# QEMU_TARGETS: neither needs the other, nor anything of an x86-64 VM's.
+say "Installing reims-restore (cargo install)"
+RESTORE_BIN="$(dirname "$BIN")/reims-restore"
+OLD_RESTORE=""
+if [[ $WINDOWS == 1 ]]; then
+  RESTORE_BIN="$(dirname "$BIN")/reims-restore.exe"
+  OLD_RESTORE=$(set_aside "$RESTORE_BIN") || die "could not rename $(shown "$RESTORE_BIN") aside for the install, as Windows needs for a program that may be running"
 fi
+(cd "$ROOT" && CARGO_TARGET_DIR="$CACHE/ctl-target" cargo install --locked --force --quiet --path crates/reims-restore) || {
+  s=$?
+  [[ -z $OLD_RESTORE ]] || put_back "$RESTORE_BIN" "$OLD_RESTORE"
+  exit "$s"
+}
+[[ -z $OLD_RESTORE ]] || put_back "$RESTORE_BIN" "$OLD_RESTORE"
+[[ -x "$RESTORE_BIN" ]] || die "cargo install left no $(shown "$RESTORE_BIN")"
 if [[ $WINDOWS == 1 ]]; then
   # reims-ctl, a Windows program, takes Windows paths; its update runs this
   # script in this bash. It installs reims-util beside itself where its commit
@@ -918,23 +956,110 @@ else
   "$BIN" __record-install --repo "$ROOT" ${QEMU_DIR:+--qemu "$QEMU_DIR"} --commit "$COMMIT"
 fi
 
+# ------------------------------------------------------------------ the windows' app entry
+
+# desktop_exec PATH: PATH as a desktop entry's Exec runs it: as it is where it holds none of the
+# characters the specification reserves, else in double quotes, a quote, backquote, dollar sign
+# or backslash escaped with a backslash and that backslash doubled for the file's own string
+# escapes, and a percent sign doubled, which would be a field code.
+desktop_exec() {
+  local p=$1
+  if [[ $p =~ ^[A-Za-z0-9/._+-]+$ ]]; then
+    printf '%s' "$p"
+    return
+  fi
+  p=${p//\\/\\\\\\\\}
+  p=${p//\"/\\\\\"}
+  p=${p//\`/\\\\\`}
+  p=${p//\$/\\\\\$}
+  p=${p//%/%%}
+  printf '"%s"' "$p"
+}
+
+# write_app_entry FILE BIN: FILE, the app entry GNOME finds reims-vgpu's windows by (their app ID,
+# reims-vgpu: SDL_APP_ID, crates/reims-vgpu-window's sdl_thread/ui.rs), written over one an
+# earlier install wrote, which its marker line tells apart; one without the line is someone
+# else's and is left. Hidden from the menus (NoDisplay), it runs BIN, reims-ctl, in a terminal.
+# GNOME keeps the person's answer to "Allow inhibiting shortcuts" for the app it names, where a
+# window that maps to no app is asked at every focus.
+APP_ENTRY_MARK="# Written by reims-ctl's install (scripts/install-ctl.sh), which rewrites it at each install and update."
+write_app_entry() {
+  local file=$1 bin=$2 tmp
+  if [[ -e $file ]] && ! grep -qxF "$APP_ENTRY_MARK" "$file" 2>/dev/null; then
+    warn "$file is not one reims-ctl's install wrote, so it is left as it is: GNOME takes it as the app of reims-vgpu's windows"
+    return 0
+  fi
+  # Not the install's end: reims-ctl is installed by now, and works without the entry.
+  if ! mkdir -p "$(dirname "$file")" || ! tmp="$(mktemp "$file.XXXXXX")"; then
+    warn "could not write $file, so GNOME asks at each focus of a VM's window whether it may take the shell's shortcuts"
+    return 0
+  fi
+  if ! cat > "$tmp" <<ENTRY || ! chmod 644 "$tmp" || ! mv -f "$tmp" "$file"; then
+$APP_ENTRY_MARK
+[Desktop Entry]
+Type=Application
+Name=reims-vgpu
+Comment=The windows of reims-ctl's VMs
+Exec=$(desktop_exec "$bin")
+Terminal=true
+NoDisplay=true
+StartupWMClass=reims-vgpu
+ENTRY
+    rm -f "$tmp"
+    warn "could not write $file, so GNOME asks at each focus of a VM's window whether it may take the shell's shortcuts"
+    return 0
+  fi
+  APP_ENTRY=$file
+}
+
+APP_ENTRY=""
+if [[ $OS == Linux ]]; then
+  write_app_entry "$(xdg XDG_DATA_HOME .local/share)/applications/reims-vgpu.desktop" "$BIN"
+fi
+
+# check_note BIN: how to check this host with BIN, the reims-ctl just installed, and where the
+# user's shell won't run BIN as reims-ctl, what puts its directory first on PATH. That directory
+# is Cargo's home's bin, which rustup's env file there puts first and which a new terminal has,
+# from the lines rustup added to the shell's profile (on Windows, from the user's PATH, where
+# rustup put it); or, where CARGO_INSTALL_ROOT names another, that one's bin, which nothing of
+# rustup's puts on PATH, so the user does.
+check_note() {
+  local dir home env
+  dir="$(dirname "$1")"
+  if [[ $WINDOWS == 1 ]]; then
+    echo "Check this host, in a new PowerShell or Windows Terminal window:"
+    if [[ -z ${CARGO_INSTALL_ROOT:-} ]]; then
+      echo "  reims-ctl doctor"
+    else
+      echo "  & '$(shown "$1")' doctor"
+      echo
+      warn "$(shown "$dir"), CARGO_INSTALL_ROOT's bin, is on no PATH rustup set: add it to your PATH (Windows' \"Edit environment variables for your account\") to run reims-ctl by its name"
+    fi
+    return 0
+  fi
+  # By its full path, which works before PATH finds reims-ctl.
+  echo "Check this host:"
+  printf '  %q doctor\n' "$1"
+  [[ "$(PATH="$START_PATH" command -v reims-ctl 2>/dev/null)" != "$1" ]] || return 0
+  echo
+  home="${CARGO_HOME:-$HOME/.cargo}"
+  if [[ $dir == "$home/bin" ]]; then
+    # As the user types it: their shell expands $HOME.
+    # shellcheck disable=SC2016
+    env='$HOME/.cargo/env'
+    [[ -z ${CARGO_HOME:-} ]] || env="$CARGO_HOME/env"
+    warn "$dir is not first on your PATH: open a new terminal, or run: . \"$env\""
+  else
+    warn "$dir, CARGO_INSTALL_ROOT's bin, is not first on your PATH, and a new terminal won't put it there: add it in your shell's profile, as with: export PATH=\"$dir:\$PATH\""
+  fi
+}
+
 echo
 printf '%sreims-ctl is installed.%s\n' "$green$bold" "$off"
 echo "  reims-ctl            the interactive interface: create, start and stop VMs"
 echo "  reims-ctl help       the same from a shell"
 [[ -z $QEMU_DIR ]] || echo "  QEMU                 $(shown "$QEMU_DIR")"
+[[ -z $APP_ENTRY ]] || echo "  app entry            $APP_ENTRY, which GNOME knows the VMs' windows by"
 echo
-if [[ $WINDOWS == 1 ]]; then
-  # rustup put cargo's bin on the user's PATH, which a new window has.
-  echo "Check this host, in a new PowerShell or Windows Terminal window:"
-  echo "  reims-ctl doctor"
-  exit 0
-fi
-mac_gpu_note
-# By its full path, which works before PATH finds reims-ctl.
-echo "Check this host:"
-printf '  %q doctor\n' "$BIN"
-if [[ "$(PATH="$START_PATH" command -v reims-ctl 2>/dev/null)" != "$BIN" ]]; then
-  echo
-  warn "$(dirname "$BIN") is not first on your PATH: open a new terminal, or run: . \"\$HOME/.cargo/env\""
-fi
+[[ $WINDOWS == 1 ]] || mac_gpu_note
+check_note "$BIN"

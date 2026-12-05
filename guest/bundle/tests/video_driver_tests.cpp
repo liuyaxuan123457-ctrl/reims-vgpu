@@ -1348,7 +1348,7 @@ struct ContextParamList {
 
 // Each decoder's tile parameter (0xb) is answered whole, from the host decoder's caps and the
 // device's plane alignment, with no alignment or size 0 (H.264's canvas row alone is 0); a
-// parameter the driver does not know is left as it came, as AMD's driver leaves it.
+// parameter the driver does not know is left as it came, and the list is answered success.
 void checkTileInfo()
 {
 	for (uint64_t codec : {kCodecH264, kCodecHevc}) {
@@ -1873,8 +1873,9 @@ void checkPixelPools()
 // the bitstream ring (buffer 0 of pool 0, its capacity, the access unit's start, and the end the
 // driver writes, P+0x0 to P+0x10), the source surface (P+0x20), its SPS and PPS records (P+0x2f0,
 // P+0x2f8), its NAL header (P+0x310, nal_unit_type at +0xc), its rate control (P+0x328: the mode,
-// the QP at +0x10 and the frame rate at +0x24) and the record the driver writes the access unit's
-// length in bits in (P+0x330, at +0x6c, and at +0x3c for AppleGVA's rate control).
+// the QP at +0x10, and the words at +0x24 and +0x28, which the driver forwards as the frame rate)
+// and the record the driver writes the access unit's length in bits in (P+0x330, at +0x6c, and at
+// +0x3c for AppleGVA's rate control).
 struct H264Encode {
 	std::vector<uint8_t> sps;
 	rgfx::video::h264::Pps pps;
@@ -1942,9 +1943,9 @@ uint32_t queryEncode(void *token)
 // An encode is sent with the settings AppleGVA's records give, and published to AppleGVA as it is
 // queried done:
 // - the settings: the SPS's profile and level, the PPS's entropy coder, the source's size, the
-//   rate control's QP as a constant QP and its frame rate, no keyframes of the host's own; an IDR
-//   NAL header forces a keyframe, another does not; the frames count up in display order; the
-//   access unit takes the ring's capacity but a byte;
+//   rate control's QP as a constant QP and its words at +0x24 and +0x28 as the frame rate, no
+//   keyframes of the host's own; an IDR NAL header forces a keyframe, another does not; the
+//   frames count up in display order; the access unit takes the ring's capacity but a byte;
 // - the access unit lands in the ring at its start, wrapping at the ring's end, with the end
 //   cursor past it and its length in bits; a second query publishes nothing again;
 // - a frame the host failed, or whose access unit fills the ring, publishes none (the end at the
@@ -2138,8 +2139,11 @@ void checkHevcEncodeFrames()
 	g_encodeRates = 1u << RGFX_VIDEO_RATE_CQP;
 	g_encodes.clear();
 	g_encodeWork.clear();
-	constexpr uint32_t kBuffer = 0x1000;
-	const uint64_t bufferAt = allocate(g_driver, 0, kBuffer);
+	// The pool's buffers are whole pages of the process (4 KiB on x86-64, 16 KiB on arm64): an ask
+	// of 0x1000 bytes is a page's buffer.
+	constexpr uint32_t kAsked = 0x1000;
+	const uint32_t page = (uint32_t)getpagesize(), bufferBytes = (kAsked + page - 1) & ~(page - 1);
+	const uint64_t bufferAt = allocate(g_driver, 0, kAsked);
 	CHECK(bufferAt != 0, "the bitstream buffer refused");
 	const uint8_t *buffer = (const uint8_t *)bufferAt;
 	IOSurfaceRef source = canvas(640, 480, '420v');
@@ -2175,7 +2179,7 @@ void checkHevcEncodeFrames()
 	const SentEncode &sent = g_encodes[0];
 	const RgfxVideoEncodeSettings &st = sent.settings;
 	CHECK(sent.surface == IOSurfaceGetID(source) && sent.frameIndex == 0 && sent.forceKeyframe &&
-	          sent.capacity == kBuffer / 2,
+	          sent.capacity == bufferBytes / 2,
 	      "the IDR frame's encode: surface %u, frame %llu, keyframe %d, capacity %llu", sent.surface,
 	      (unsigned long long)sent.frameIndex, sent.forceKeyframe,
 	      (unsigned long long)sent.capacity);
@@ -2230,7 +2234,7 @@ void checkHevcEncodeFrames()
 	CHECK(scheduleHevcEncode(context, after, &token) == kNotSent,
 	      "the frame after one of no slice sent");
 	g_accessUnit.clear();
-	unit(g_accessUnit, std::vector<uint8_t>(kBuffer, 0x26), true);
+	unit(g_accessUnit, std::vector<uint8_t>(bufferBytes, 0x26), true);
 	HevcEncode past(source, 1, 31, 6);
 	CHECK(scheduleHevcEncode(context, past, &token) == kOk, "the frame past the buffer not scheduled");
 	CHECK(queryEncode(token) == kQueryDone && past.size() == 0,

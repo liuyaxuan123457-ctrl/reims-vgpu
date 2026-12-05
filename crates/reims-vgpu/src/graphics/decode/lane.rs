@@ -448,7 +448,10 @@ impl Lane {
             let lane = Arc::clone(self);
             let spawned = std::thread::Builder::new()
                 .name(format!("reims-vgpu.graphics-lane-{:#x}", self.queue))
-                .spawn(move || lane.serve());
+                .spawn(move || {
+                    reims_vgpu_vulkan::pacing::name_this_thread();
+                    lane.serve()
+                });
             state = self.state.lock();
             if spawned.is_ok() {
                 continue;
@@ -1232,7 +1235,14 @@ mod tests {
     }
 
     /// 2048 busy queues, the most a process may make, hold one thread each and the budget's, at
-    /// most: the threads a device makes are bounded whatever its processes do.
+    /// most: the threads a device makes are bounded whatever its processes do. Where the host
+    /// refuses a lane its own thread, the lane runs its jobs where they are taken, on the test's
+    /// thread, and such a job counts itself and passes, since that thread opens the gate only
+    /// after: waiting there, it would hold the test for good. GitHub's macos-26 runner (3 cores,
+    /// 7 GiB) lets a process have 2048 threads (`kern.num_taskthreads`) and a user 1333
+    /// (`kern.maxprocperuid`), where the M3 Max lets a process have 16384, so the test's 2048
+    /// lanes and 16 budget threads met a refused spawn there (measured 2026-12-04, run
+    /// 47245616506).
     #[test]
     fn busy_lanes_hold_one_thread_each_and_the_budget_s() {
         const QUEUES: u64 = 2048;
@@ -1243,12 +1253,15 @@ mod tests {
         let lanes: Vec<Arc<Lane>> = (0..QUEUES)
             .map(|queue| Lane::new(queue, Arc::clone(&budget)))
             .collect();
+        let test = std::thread::current().id();
         for lane in &lanes {
             for _ in 0..3 {
                 let (gate, running) = (Arc::clone(&gate), Arc::clone(&running));
                 lane.run(Box::new(move || {
                     running.fetch_add(1, Ordering::AcqRel);
-                    gate.pass();
+                    if std::thread::current().id() != test {
+                        gate.pass();
+                    }
                 }));
             }
         }
